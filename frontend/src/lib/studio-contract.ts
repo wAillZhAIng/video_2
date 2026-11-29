@@ -10,6 +10,7 @@ export interface StudioProductReferencePlan {
 
 export interface PipelineStart {
   dialogue_audio_policy?: "auto" | "native" | "tts" | "skip" | null;
+  assembly_audio_policy?: "preserve" | "fade" | "mute" | null;
   automatic_draft_assembly?: boolean;
   automatic_final_assembly?: boolean;
   product_reference_plan?: StudioProductReferencePlan | null;
@@ -21,6 +22,8 @@ export interface PipelineStart {
   shot_ids?: (string)[] | null;
   prompt_overrides?: Record<string, any>;
   reference_image_ids?: Record<string, any>;
+  reference_video_defaults?: Record<string, any>[];
+  shot_reference_video_overrides?: Record<string, any>;
   motion_reference_overrides?: Record<string, any>;
   max_retries?: number;
 }

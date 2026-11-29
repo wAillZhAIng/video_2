@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse
@@ -40,6 +40,7 @@ class GenerateBatchRequest(BaseModel):
     quality: dict[str, Any] | None = None
     width: int = Field(default=576, ge=256, le=3840)
     height: int = Field(default=1024, ge=256, le=3840)
+    audio_mode: Literal["ambient_only", "mute", "auto"] = "ambient_only"
 
 
 @router.get("/status")
@@ -74,6 +75,7 @@ def trigger_generate(payload: GenerateBatchRequest, session: Session = Depends(g
         quality=payload.quality,
         width=payload.width,
         height=payload.height,
+        audio_mode=payload.audio_mode,
     )
 
 

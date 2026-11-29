@@ -14,6 +14,7 @@ class StudioProductReferencePlan(StudioInput):
 
 class PipelineStart(StudioInput):
     dialogue_audio_policy:Literal['auto','native','tts','skip']|None=None
+    assembly_audio_policy:Literal['preserve','fade','mute']|None=None
     automatic_draft_assembly:bool=False
     automatic_final_assembly:bool=True
     product_reference_plan:StudioProductReferencePlan|None=None

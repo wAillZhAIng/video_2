@@ -651,6 +651,7 @@ def start_generation_batch(
     quality: dict[str, Any] | None = None,
     width: int = 576,
     height: int = 1024,
+    audio_mode: str = "ambient_only",
 ) -> dict[str, Any]:
     archive_dir = r"E:\vast视频"
     try:
@@ -709,7 +710,12 @@ def start_generation_batch(
         total_items=len(chosen),
         completed_items=0,
         failed_items=0,
-        options_json={"quality": q_opts, "width": width, "height": height},
+        options_json={
+            "quality": q_opts,
+            "width": width,
+            "height": height,
+            "audio_mode": audio_mode if audio_mode in {"ambient_only", "mute", "auto"} else "ambient_only",
+        },
         download_report_json={},
     )
     session.add(batch)
@@ -741,9 +747,13 @@ def cancel_generation_batch(session: Session, batch_id: str) -> dict[str, Any]:
     if not batch:
         raise AppError(404, "feishu_batch_missing", "批量生成任务不存在")
     for item in session.scalars(select(FeishuGenerationQueueItem).where(FeishuGenerationQueueItem.batch_id == batch.id)):
-        if item.status in ("queued", "preparing"):
+        if item.status in ("queued", "preparing", "running"):
             item.status = "cancelled"
             item.finished_at = utcnow()
+            if item.studio_run_id:
+                run = session.get(m.StudioRun, item.studio_run_id)
+                if run and run.status in ("queued", "running"):
+                    run.status = "paused"
     if batch.status not in TERMINAL_BATCH_STATUSES:
         batch.status = "cancelled"
         batch.finished_at = utcnow()
@@ -781,7 +791,7 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
     from app.schemas_cinematic import MotionReferenceInput
     from app.schemas_product_library import ExistingProjectProductBind, ExistingProjectShotProduct
     from app.schemas_studio import PipelineStart, ProjectReferenceVideoConfig
-    from app.services.parser import DeterministicScriptParser
+    from app.services.parser import DeterministicScriptParser, strip_music_from_audio_direction
     from app.services import product_library as pl_service
     from app.services import project_reference_videos as prv_service
     from app.services.studio_pipeline import create_pipeline
@@ -801,9 +811,30 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
     session.add(project)
     session.flush()
 
+    opts = dict(batch.options_json or {})
+    audio_mode = str(opts.get("audio_mode") or "ambient_only")
+    if audio_mode not in {"ambient_only", "mute", "auto"}:
+        audio_mode = "ambient_only"
+
     parsed = DeterministicScriptParser().parse(item.script_text)
     if not parsed.get("shots"):
         raise AppError(422, "feishu_script_no_shots", f"{item.script_column} 无法解析出分镜，请检查脚本格式")
+
+    if audio_mode in {"ambient_only", "mute"}:
+        music_guard = (
+            "严禁生成任何背景音乐、配乐、人声或声音；画面保持安静"
+            if audio_mode == "mute"
+            else "严禁生成任何背景音乐、配乐、哼唱或人声歌唱；仅保留真实物理环境音与动作音效"
+        )
+        for s_item in parsed["shots"]:
+            if audio_mode == "mute":
+                s_item["audio_direction"] = ""
+                s_item["dialogue"] = ""
+            else:
+                s_item["audio_direction"] = strip_music_from_audio_direction(s_item.get("audio_direction") or "")
+            existing_neg = str(s_item.get("negative_prompt") or "").strip()
+            if music_guard not in existing_neg:
+                s_item["negative_prompt"] = f"{existing_neg}；{music_guard}".strip("；")
 
     script = m.ScriptRevision(
         project_id=project.id,
@@ -892,9 +923,9 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
     project.status = "script_approved"
     session.flush()
 
-    opts = dict(batch.options_json or {})
     start_payload = PipelineStart(
-        dialogue_audio_policy="auto",
+        dialogue_audio_policy="skip" if audio_mode == "mute" else "auto",
+        assembly_audio_policy="mute" if audio_mode == "mute" else "preserve",
         automatic_draft_assembly=False,
         automatic_final_assembly=True,
         quality=opts.get("quality"),

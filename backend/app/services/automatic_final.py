@@ -33,7 +33,7 @@ def _transition(value):
     return {'type':kind,'duration':duration,'audio':'crossfade'}
 
 
-def export_target(script, shots, transition_values=None):
+def export_target(script, shots, transition_values=None, *, audio_policy=None):
     project = (script.parsed_json or {}).get('project', {}) if script else {}
     constraints = project.get('constraints') or []
     lines = constraints.splitlines() if isinstance(constraints, str) else constraints
@@ -53,7 +53,8 @@ def export_target(script, shots, transition_values=None):
             'fps': fps, 'subtitles': False, 'source': 'screenplay' if specifications else 'source_clips',
             'shot_durations': {shot.id: shot.duration_seconds for shot in shots},
             'duration_policy': 'use_storyboard_duration', 'unspecified_transition': 'cut',
-            'transitions':transitions}
+            'transitions':transitions,
+            **({'audio_policy': audio_policy} if audio_policy in {'preserve', 'fade', 'mute'} else {})}
 
 
 def preserve_native_speech(target, native_speech_shot_ids=()):
@@ -79,8 +80,9 @@ def timeline_parameters(target, videos, probes):
     fps = target.get('fps') or max(24, math.ceil(max(probe['fps'] for probe in probes) - 1e-6))
     if fps > 60:
         raise AppError(422, 'automatic_final_fps', '源片帧率超过自动成片支持的 60 fps')
+    req_audio = target.get('audio_policy')
     output = {'resolution_mode': 'source', 'fps': fps, 'codec': 'libx264',
-              'audio_policy': 'preserve', 'subtitles': False}
+              'audio_policy': req_audio if req_audio in {'preserve', 'fade', 'mute'} else 'preserve', 'subtitles': False}
     resolution = target.get('resolution')
     if resolution:
         width, height = SIZES[resolution]

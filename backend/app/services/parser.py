@@ -22,13 +22,76 @@ _TRAILING_TIME_PAREN = re.compile(
 _LEADING_TIME_RANGE = re.compile(rf"^{_TIME_RANGE_INNER}(?:\s+(.*))?$")
 
 _GLOBAL_HEADER_LINE = re.compile(r"^\s*(?:【\s*(?:全局设定|全局锚点|全局规则|通用设定)\s*】|(?:全局设定|全局锚点)\s*[：:])\s*(.*)$")
+_POSTAMBLE_HEADER_LINE = re.compile(
+    r"^\s*(?:\d{1,2}\s+)?(?:全片约束|最终质量控制|质量控制|禁止事项|全片禁止|全局禁止|音频约束)(?:[（(][^）)]*[)）])?\s*$"
+    r"|^\s*【\s*(?:全片约束|最终质量控制|质量控制|禁止事项|全片禁止|全局禁止)\s*】\s*$"
+)
 _SECTION_DIVIDER_LINE = re.compile(r"^\s*(?:【[^】]*(?:分镜|镜头|脚本)[^】]*】|-{3,}|={3,})\s*$")
 _ASPECT_RATIO_RE = re.compile(r"\b(9:16|16:9|1:1)\b")
 _BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-•*▪▫]\s+)")
 
 _LEGACY_META_KEYS = {"项目标题", "内容类型", "统一主角", "统一画面风格"}
-_NEGATIVE_KEYS = ("负面提示词", "禁止项", "质量与禁止项", "禁止")
-_AUDIO_KEYS = ("声音提示", "声音", "音效", "音乐")
+_NEGATIVE_KEYS = ("负面提示词", "禁止项", "质量与禁止项", "禁止事项", "禁止")
+_AUDIO_KEYS = (
+    "声音提示",
+    "同步音效",
+    "声音",
+    "音效",
+    "音频",
+    "音频约束",
+    "声音设计",
+    "音效设计",
+    "声效",
+    "音乐",
+    "背景音乐",
+    "配乐",
+    "背景配乐",
+    "BGM",
+    "bgm",
+    "音轨",
+)
+_MUSIC_PHRASE_RE = re.compile(
+    r"(?:\d+\s*bpm|背景音乐|背景配乐|配乐|bgm|soundtrack|score|流行女声|女声配乐|男声配乐|"
+    r"电子流行|复古合成器|独立民谣|副歌高潮|副歌段|高潮鼓点|节奏鼓点|音乐节拍|音乐起奏|音乐延续|"
+    r"无背景音乐|无配乐|无音乐|无bgm|no\s+(?:background\s+)?music|no\s+bgm)",
+    re.IGNORECASE,
+)
+_MUSIC_PAREN_RE = re.compile(
+    r"[（(][^）)]*(?:bpm|配乐|背景音乐|bgm|流行女声|电子流行|音乐节拍|无音乐|无配乐|no\s+music)[^）)]*[)）]",
+    re.IGNORECASE,
+)
+_MUSIC_LINK_SPLIT_RE = re.compile(
+    r"^.*?(?:bpm|配乐|背景音乐|bgm|流行女声|电子流行|独立节奏|副歌|高潮).*?(?:伴随|配合|混合|叠加|衔接|同步|留出(?:最后)?(?:约)?\d+(?:\.\d+)?\s*(?:秒|s)?(?:的)?)(.+)$",
+    re.IGNORECASE,
+)
+_PURE_NO_MUSIC_PREFIX_RE = re.compile(
+    r"^(?:(?:纯粹|完全|全程)?(?:无背景音乐|无配乐|无音乐|无bgm)(?:的|、|，|,|；|;)?|留出(?:最后)?(?:约)?\d+(?:\.\d+)?\s*(?:秒|s)?(?:的)?|同步(?!音效))\s*",
+    re.IGNORECASE,
+)
+
+
+def strip_music_from_audio_direction(text: str) -> str:
+    """Remove BGM/music directives (including negated ones like '无BGM') while keeping pure foley/ambience."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    kept: list[str] = []
+    for part in re.split(r"[。；，,;\n]+", raw):
+        clause = part.strip(" 。；，,;、")
+        if not clause:
+            continue
+        clause = _PURE_NO_MUSIC_PREFIX_RE.sub("", clause).strip(" 。；，,;、")
+        if not clause:
+            continue
+        if _MUSIC_PHRASE_RE.search(clause):
+            linked = _MUSIC_LINK_SPLIT_RE.match(clause)
+            if linked:
+                tail = _PURE_NO_MUSIC_PREFIX_RE.sub("", linked.group(1)).strip(" 。；，,;、")
+                if tail and not _MUSIC_PHRASE_RE.search(tail):
+                    kept.append(tail)
+            continue
+        kept.append(clause)
+    return "，".join(dict.fromkeys(kept))
 _DIALOGUE_KEYS = ("台词", "对话")
 _CAMERA_KEYS = ("运镜", "运镜/衔接", "运镜与衔接", "运镜与光线", "景别与运镜")
 _LIGHTING_KEYS = ("光线", "光线与产品细节", "光线/产品细节", "光线与音效", "运镜与光线")
@@ -190,6 +253,8 @@ def _extract_global_setting(preamble_lines: list[str]) -> tuple[dict[str, str], 
                 if cleaned and any(ch in cleaned for ch in ("风格", "质感", "景深", "光影", "音效", "视角")):
                     _classify_global_line(cleaned, global_lines, negative_parts)
                 continue
+            if any(ak in key for ak in ("音频", "音乐", "配乐", "BGM", "bgm")):
+                continue
             if val:
                 _classify_global_line(f"{key}：{val}", global_lines, negative_parts)
             continue
@@ -207,7 +272,10 @@ def _extract_global_setting(preamble_lines: list[str]) -> tuple[dict[str, str], 
 def _classify_global_line(line: str, global_lines: list[str], negative_parts: list[str]) -> None:
     cleaned = re.sub(r"总时长\s*[：:]?\s*\d+(?:\.\d+)?\s*(?:秒|s|S)?\s*[｜|，,。；;]?\s*", "", line).strip()
     cleaned = re.sub(r"共\s*\d+\s*个?(?:镜头|分镜)\s*[，,。；;]?\s*", "", cleaned).strip()
+    cleaned = _MUSIC_PAREN_RE.sub("", cleaned).strip(" ，,。；;|｜")
     if not cleaned:
+        return
+    if _MUSIC_PHRASE_RE.search(cleaned) and not cleaned.startswith(("人物", "服装", "产品", "车辆", "场景", "禁止", "严禁")):
         return
     # Split trailing prohibition clause if present in an inline global paragraph
     neg_match = re.search(r"(?:质量与禁止项|禁止项|严禁出现|严禁|禁止出现|禁止)[：:]?([^。\n]+)", cleaned)
@@ -239,18 +307,29 @@ class DeterministicScriptParser(ScriptParser):
             raise ValueError("脚本文本为空")
         lines = text.split("\n")
         preamble_lines: list[str] = []
+        postamble_lines: list[str] = []
         blocks: list[tuple[_HeaderSpec, list[str]]] = []
         current: tuple[_HeaderSpec, list[str]] | None = None
+        in_postamble = False
 
         for line in lines:
             header = _match_shot_header(line)
             if header:
+                in_postamble = False
                 if current:
                     blocks.append(current)
                 initial_lines = [header.inline_body] if header.inline_body else []
                 current = (header, initial_lines)
                 continue
-            if current:
+            if current and _POSTAMBLE_HEADER_LINE.match(_clean_header_candidate(line)):
+                blocks.append(current)
+                current = None
+                in_postamble = True
+                postamble_lines.append(line)
+                continue
+            if in_postamble:
+                postamble_lines.append(line)
+            elif current:
                 current[1].append(line)
             else:
                 preamble_lines.append(line)
@@ -260,6 +339,12 @@ class DeterministicScriptParser(ScriptParser):
         has_explicit_headers = bool(blocks)
         if has_explicit_headers:
             metadata, global_context, global_negative, aspect_ratio = _extract_global_setting(preamble_lines)
+            if postamble_lines:
+                _, _, post_negative, _ = _extract_global_setting(postamble_lines)
+                if post_negative:
+                    global_negative = "；".join(
+                        dict.fromkeys(p for p in [global_negative, post_negative] if p)
+                    )
         else:
             metadata, global_context, global_negative, aspect_ratio = {}, "", "", "9:16"
             blocks = self._fallback_blocks(text)

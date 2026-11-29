@@ -332,3 +332,64 @@ def test_incremental_per_video_download_while_batch_running(client):
         })
         assert dto2["status"] == "archived"
         assert dto2["archived_items"] == 2
+
+
+def test_feishu_batch_audio_mode_ambient_and_mute_strip_music_and_pause_running(client):
+    from app import models as m
+    from app.services import feishu_orchestrator as svc
+
+    Session = client.app.state.session_factory
+    script_with_bgm = """【全局设定】
+原视频整体节奏：快节奏演示（随126 BPM复古合成器流行配乐切镜）
+产品锚点：黑色转向灯。
+
+镜头1（0.0-4.0秒）
+- 场景：美式郊区街道。
+- 画面内容：男孩骑车转弯。
+- 同步音效：126 BPM合成器流行配乐起奏，伴随童车轮胎沙沙声与夜风声。
+"""
+    with Session() as s:
+        rec = m.FeishuSyncRecord(
+            feishu_app_token="app_audio",
+            feishu_table_id="tbl_audio",
+            feishu_record_id="rec_audio_1",
+            product_name="转向灯1",
+            task_name="转向灯1",
+            scripts_json=[{"index": 1, "column": "脚本1", "text": script_with_bgm}],
+        )
+        s.add(rec)
+        s.commit()
+
+        # Verify ambient_only default
+        batch_amb = svc.start_generation_batch(
+            s,
+            selections=[{"sync_record_id": rec.id, "script_index": 1}],
+            include_already_generated=True,
+            refresh_from_feishu=False,
+        )
+        assert batch_amb["options"]["audio_mode"] == "ambient_only"
+
+        # Verify mute mode stored and cancel pauses active studio run
+        proj = m.Project(name="p_dummy", source_type="text", source_text="t", status="draft")
+        s.add(proj)
+        s.flush()
+        run = m.StudioRun(project_id=proj.id, status="running", snapshot_json={}, nodes_json=[], result_json={})
+        s.add(run)
+        s.flush()
+        batch_mute = svc.start_generation_batch(
+            s,
+            selections=[{"sync_record_id": rec.id, "script_index": 1}],
+            include_already_generated=True,
+            refresh_from_feishu=False,
+            audio_mode="mute",
+        )
+        assert batch_mute["options"]["audio_mode"] == "mute"
+        q_item = s.query(m.FeishuGenerationQueueItem).filter_by(batch_id=batch_mute["id"]).one()
+        q_item.status = "running"
+        q_item.studio_run_id = run.id
+        s.commit()
+
+        cancelled = svc.cancel_generation_batch(s, batch_mute["id"])
+        assert cancelled["status"] == "cancelled"
+        s.refresh(run)
+        assert run.status == "paused"

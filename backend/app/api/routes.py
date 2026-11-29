@@ -1,4 +1,5 @@
 from __future__ import annotations
+from app.services.parser import strip_music_from_audio_direction
 
 import asyncio
 import copy
@@ -858,7 +859,7 @@ def build_prompt(shot: StoryboardShot, version: CharacterVersion, instruction: s
             pieces.append(f"{label}固定：{profile[key]}")
     if clothing:
         pieces.append(f"默认服装固定：{clothing}")
-    pieces.extend(filter(None, [shot.visual_prompt, f"动作：{shot.action}" if shot.action else "", f"镜头运动：{shot.camera_move}" if shot.camera_move else "", f"光线：{shot.lighting}" if shot.lighting else "", f"声音方向：{shot.audio_direction}" if shot.audio_direction else ""]))
+    pieces.extend(filter(None, [shot.visual_prompt, f"动作：{shot.action}" if shot.action else "", f"镜头运动：{shot.camera_move}" if shot.camera_move else "", f"光线：{shot.lighting}" if shot.lighting else "", f"声音方向：{clean_audio}" if (clean_audio := strip_music_from_audio_direction(shot.audio_direction)) else ""]))
     if instruction:
         pieces.append(f"本次修订指令：{instruction}")
     pieces.append("连续性约束：与同项目相邻镜头保持同一人物身份、发型、面部特征和默认服装。")

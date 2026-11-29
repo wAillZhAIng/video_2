@@ -187,3 +187,61 @@ def test_parser_handles_compact_inline_shots_without_blank_lines() -> None:
     assert "双手捧住鸭蛋捏捏" in result["shots"][0]["visual_prompt"]
     assert "浅鸭蛋青色哑光鸭蛋捏捏" in result["shots"][1]["visual_prompt"]
     assert "严禁出现字幕花字" in result["shots"][0]["negative_prompt"]
+
+
+def test_parser_isolates_sync_sfx_and_postamble_constraints_without_leaking_music():
+    from app.services.parser import strip_music_from_audio_direction
+
+    raw = """==================================================
+01 整体设定（原视频复刻规则）
+==================================================
+1. 原视频基础参数
+- 视频总时长：17.0s
+- 镜头总数量：2个镜头
+- 视频画幅及分辨率：9:16 竖屏，1080x1920
+- 原视频整体节奏：货车盲区痛点引入—夜路实测（随123 BPM欧美流行女声节拍切镜）
+==================================================
+02 替换层（允许修改的内容）
+==================================================
+- 产品名称：TURNSIGNAL Bike Turn Signal Light。
+==================================================
+03 逐镜头提示词（执行层）
+==================================================
+镜头1（0.0-4.0秒）：
+- 场景：波士顿近郊微湿沥青社区街道。
+- 画面内容：男孩骑童车急刹停稳。
+- 同步音效：123 BPM欧美流行女声配乐起奏，同步货车沉重柴油机轰鸣、气刹排气声及童车急刹摩擦声。
+镜头2（4.0-6.3秒）：
+- 场景：波士顿夜间十字路口。
+- 画面内容：尾灯地面投射橙色双箭头。
+- 同步音效：123 BPM流行女声配乐于5.0s自然提前收尾，留出1秒真实夜路微风与童车胎噪。
+==================================================
+04 全片约束（最终质量控制）
+==================================================
+1. 参数约束：严格锁定总时长17.0s。
+5. 音频约束：保留123 BPM F大调欧美流行女声配乐，刹车音效同步。
+6. 禁止事项：严禁生成文字贴片与汉字乱码。
+"""
+    result = DeterministicScriptParser().parse(raw)
+    assert len(result["shots"]) == 2
+    s1, s2 = result["shots"]
+    assert "123 BPM" not in s1["visual_prompt"]
+    assert "同步音效" not in s1["visual_prompt"]
+    assert "123 BPM" not in s2["visual_prompt"]
+    assert "音频约束" not in s2["visual_prompt"]
+    assert "严禁生成文字贴片与汉字乱码" in s1["negative_prompt"]
+    assert "严禁生成文字贴片与汉字乱码" in s2["negative_prompt"]
+    assert strip_music_from_audio_direction(s1["audio_direction"]) == "货车沉重柴油机轰鸣、气刹排气声及童车急刹摩擦声"
+    assert strip_music_from_audio_direction(s2["audio_direction"]) == "真实夜路微风与童车胎噪"
+    assert strip_music_from_audio_direction("纯粹无配乐的清脆咔嚓裂壳声，无BGM") == "清脆咔嚓裂壳声"
+
+
+def test_music_cues_ignores_negated_bgm_phrases():
+    from types import SimpleNamespace
+    from app.services.music_cues import _inferred_audio_music
+
+    shots = [
+        SimpleNamespace(id="s1", audio_direction="00:00-00:03轻柔美式英语ASMR耳语，同步清脆裂壳声，无BGM"),
+        SimpleNamespace(id="s2", audio_direction="纯粹无配乐的清脆咔嚓裂壳声与泡沫挤压声"),
+    ]
+    assert _inferred_audio_music(shots) == []

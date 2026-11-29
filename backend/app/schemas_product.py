@@ -135,8 +135,8 @@ class AssemblyOutput(ProductModel):
 
 
 class TimelineRequest(ProductModel):
-    clips: list[TimelineClip] = Field(min_length=1, max_length=20)
-    transitions: list[TimelineTransition] = Field(default_factory=list, max_length=19)
+    clips: list[TimelineClip] = Field(min_length=1, max_length=30)
+    transitions: list[TimelineTransition] = Field(default_factory=list, max_length=29)
     output: AssemblyOutput = Field(default_factory=AssemblyOutput)
     service_id: str | None = None
 
@@ -155,4 +155,4 @@ class AssemblyPatch(ProductModel):
 
 class AssemblySubmit(ProductModel):
     revision: int = Field(ge=1)
-    transition_index: int | None = Field(default=None, ge=0, le=18)
+    transition_index: int | None = Field(default=None, ge=0, le=28)

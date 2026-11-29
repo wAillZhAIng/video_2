@@ -239,11 +239,11 @@ def create_pipeline(session, settings, project_id, options, *, prior_quality=Non
         from app.services.automatic_final import export_target
         # Legacy partial-shot calls can still create clips independently.
         if len(shots) == len(_shots(session, project_id)):
-            if len(shots) > 20:
-                raise AppError(422, 'automatic_final_clip_limit', '当前合成引擎一次支持 20 镜，请拆成多个制作项目')
+            if len(shots) > 30:
+                raise AppError(422, 'automatic_final_clip_limit', '当前合成引擎一次支持 30 镜，请拆成多个制作项目')
             transitions = [(detail.photography_json or {}).get('transition') if detail else None
                 for detail in (production_context(session, shot)[0] for shot in shots[:-1])]
-            automatic_final = export_target(script, shots, transitions)
+            automatic_final = export_target(script, shots, transitions, audio_policy=raw.get('assembly_audio_policy'))
 
     # Freeze the native video sources before any child task is dispatched.
     # Project defaults are used only when a shot has no explicit override;
@@ -1013,8 +1013,8 @@ def _queue_automatic_render(session, settings, run, nodes, *, retry=False):
     target = run.snapshot_json.get('automatic_final')
     mode = 'automatic_final' if target else 'automatic_draft'
     shot_ids=run.snapshot_json.get('shot_ids', [])
-    if target and len(shot_ids) > 20:
-        raise AppError(422, 'automatic_final_clip_limit', '自动成片每次最多支持 20 个镜头')
+    if target and len(shot_ids) > 30:
+        raise AppError(422, 'automatic_final_clip_limit', '自动成片每次最多支持 30 个镜头')
     videos = []
     input_hashes = {}
     for shot_id in shot_ids:
@@ -1045,7 +1045,8 @@ def _queue_automatic_render(session, settings, run, nodes, *, retry=False):
         service_id=service.id
     if target:
         from app.services.automatic_final import timeline_parameters, preserve_native_speech
-        native_speech_shots=run.snapshot_json.get('shot_ids', []) if run.snapshot_json.get('options',{}).get('dialogue_audio_policy') == 'native' else []
+        opts_snap = run.snapshot_json.get('options', {})
+        native_speech_shots=run.snapshot_json.get('shot_ids', []) if opts_snap.get('dialogue_audio_policy') == 'native' and opts_snap.get('assembly_audio_policy') != 'mute' else []
         target=preserve_native_speech(target,native_speech_shots)
         _, service = resolve_service(session, 'final_assembly', service_id, run.project_id)
         tools = replace(settings, ffprobe_path=service['settings'].get('ffprobe_path') or settings.ffprobe_path)
@@ -1055,7 +1056,8 @@ def _queue_automatic_render(session, settings, run, nodes, *, retry=False):
     else:
         clips = [{'video_id':video.id,'trim_start':0,'trim_end':None} for video in videos]
         transitions = [{'type':'cut','duration':0,'audio':'cut'} for _ in clips[1:]]
-        output = {'resolution_mode':'source','fps':24,'codec':'libx264','audio_policy':'preserve','subtitles':False}
+        req_audio = run.snapshot_json.get('options', {}).get('assembly_audio_policy')
+        output = {'resolution_mode':'source','fps':24,'codec':'libx264','audio_policy': req_audio if req_audio in {'preserve', 'fade', 'mute'} else 'preserve','subtitles':False}
     config=TimelineRequest.model_validate({'clips':clips,'transitions':transitions,'output':output,'service_id':service_id})
     timeline=validate_timeline(session,settings,run.project_id,config,allow_unreviewed_draft=True)
     timeline['automatic_generation_inputs_by_shot']=input_hashes

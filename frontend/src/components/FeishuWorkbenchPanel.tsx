@@ -81,6 +81,7 @@ export function FeishuWorkbenchPanel({
   const [previewLoaded, setPreviewLoaded] = useState(false);
   const [aspectRatio, setAspectRatio] = useState<'9:16' | '16:9'>('9:16');
   const [resolution, setResolution] = useState<'4k' | '1080p' | '720p'>('4k');
+  const [audioMode, setAudioMode] = useState<'ambient_only' | 'mute' | 'auto'>('ambient_only');
 
   const keyOf = (item: Row) => `${item.sync_record_id}::${item.script_index}`;
 
@@ -187,6 +188,7 @@ export function FeishuWorkbenchPanel({
             processing: resolution === '4k' ? 'ai_super_resolution' : 'native',
           },
           ...dims,
+          audio_mode: audioMode,
         }),
       });
       setNotice(`已创建批量生成队列 ${batch.id}（共 ${batch.total_items} 条视频），全部完成后将自动下载至 ${batch.archive_dir} 并按产品名归档`);
@@ -394,6 +396,13 @@ export function FeishuWorkbenchPanel({
                 <option value="4k">4K AI 超分（推荐）</option>
                 <option value="1080p">1080p</option>
                 <option value="720p">720p 原生</option>
+              </select>
+            </FormField>
+            <FormField label="音频模式">
+              <select value={audioMode} onChange={(e) => setAudioMode(e.target.value as 'ambient_only' | 'mute' | 'auto')} disabled={busy}>
+                <option value="ambient_only">纯无音乐 · 仅保留纯净环境音（推荐）</option>
+                <option value="mute">完全静音 · 去除所有音轨（-an）</option>
+                <option value="auto">按脚本原样</option>
               </select>
             </FormField>
           </div>

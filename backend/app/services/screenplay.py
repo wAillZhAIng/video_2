@@ -1,3 +1,6 @@
+from app.services.parser import strip_music_from_audio_direction as _clean_diegetic_audio
+
+
 import json
 from sqlalchemy import select, func
 from app.core.errors import AppError
@@ -269,8 +272,8 @@ def generation_inputs(session, shot, settings, *, allow_no_visual_references=Fal
         '[Shot 1] '+shot.visual_prompt, 'Shot-level action: '+shot.action, 'Environment: '+json.dumps(environment,ensure_ascii=False),
         'Camera: '+shot.camera_move+' '+json.dumps(photography,ensure_ascii=False),
         production_heading,*performances,*dialogue,
-        'overall_soundscape:', '\n'.join(json.dumps({k:x.get(k) for k in ('kind','description','start_seconds','end_seconds','volume')},ensure_ascii=False) for x in audio if x['kind']!='music' and not x.get('relative_path')) or shot.audio_direction or 'Quiet room tone accompanies the visible actions.',
-        'non_diegetic_music:', 'N/A'])
+        'overall_soundscape:', '\n'.join(json.dumps({k:x.get(k) for k in ('kind','description','start_seconds','end_seconds','volume')},ensure_ascii=False) for x in audio if x['kind']!='music' and not x.get('relative_path')) or _clean_diegetic_audio(shot.audio_direction) or 'Quiet room tone and natural physical foley matching the visible actions only; no background music, no singing.',
+        'non_diegetic_music:', 'None. Strictly no background music, no soundtrack, no singing.'])
     bundle['reference_manifest']=reference_manifest(actors,references,stage='video',policy=policy,excluded=excluded)
     bundle['reference_manifest']['speakers']=[{'participant_id':identifier,'subject_tag':subjects[identifier],'speaker_tag':f'S{number}'} for identifier,number in speakers.items()]
     from app.services.cinematic_rules import fingerprint
