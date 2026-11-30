@@ -428,20 +428,29 @@ def run_render(settings, factory, identifier,gpu_release_evidence=None):
             'gpu_release_check':gpu_release_evidence,
             'sha256':digest,'source_preserved':True,'elapsed_seconds':time.monotonic()-started,'command':command,
             'visual_quality':{'status':'human_review_required','score':None,'limits':'分辨率、解码和时序验证不判断脸部身份、动作、闪烁或原生细节质量'}}
-        with factory() as session:
-            item=session.get(QualityRender,identifier); source_video=session.get(m.VideoRevision,item.source_video_id)
-            revision=(session.scalar(select(func.max(m.VideoRevision.revision)).where(m.VideoRevision.shot_id==source_video.shot_id)) or 0)+1
-            video=m.VideoRevision(project_id=source_video.project_id,shot_id=source_video.shot_id,generation_job_id=source_video.generation_job_id,
-                relative_path=relative,revision=revision,review_status='pending',instruction=source_video.instruction,
-                metadata_json={**source_video.metadata_json,'sha256':digest,'width':actual['width'],'height':actual['height'],
-                    'duration_seconds':actual['duration'],'frame_rate':actual['fps'],'file_size':actual['size_bytes'],
-                    'quality':result,'source_video_id':source_video.id,'quality_render_id':identifier})
-            video.metadata_json={**video.metadata_json,'root_source_video_id':snapshot.get('root_source_video_id',source_video.id),'processing_kind':'video_upscale',
-                'processing_chain':[*source_video.metadata_json.get('processing_chain',[]),{'kind':'video_upscale','quality_render_id':identifier,
-                    'method':snapshot['method'],'input_video_id':source_video.id,'input_sha256':snapshot['source_sha256'],'output_sha256':digest}]}
-            session.add(video);session.flush()
-            for check in checks:session.add(m.QualityCheck(video_revision_id=video.id,check_type=check['check_type'],status=check['status'],details_json=check['details']))
-            item.status='generated';item.relative_path=relative;item.video_id=video.id;item.result_json=result;session.commit()
+        def _persist_success(session):
+                item=session.get(QualityRender,identifier); source_video=session.get(m.VideoRevision,item.source_video_id)
+                revision=(session.scalar(select(func.max(m.VideoRevision.revision)).where(m.VideoRevision.shot_id==source_video.shot_id)) or 0)+1
+                video=m.VideoRevision(project_id=source_video.project_id,shot_id=source_video.shot_id,generation_job_id=source_video.generation_job_id,
+                    relative_path=relative,revision=revision,review_status='pending',instruction=source_video.instruction,
+                    metadata_json={**source_video.metadata_json,'sha256':digest,'width':actual['width'],'height':actual['height'],
+                        'duration_seconds':actual['duration'],'frame_rate':actual['fps'],'file_size':actual['size_bytes'],
+                        'quality':result,'source_video_id':source_video.id,'quality_render_id':identifier})
+                video.metadata_json={**video.metadata_json,'root_source_video_id':snapshot.get('root_source_video_id',source_video.id),'processing_kind':'video_upscale',
+                    'processing_chain':[*source_video.metadata_json.get('processing_chain',[]),{'kind':'video_upscale','quality_render_id':identifier,
+                        'method':snapshot['method'],'input_video_id':source_video.id,'input_sha256':snapshot['source_sha256'],'output_sha256':digest}]}
+                session.add(video);session.flush()
+                for check in checks:session.add(m.QualityCheck(video_revision_id=video.id,check_type=check['check_type'],status=check['status'],details_json=check['details']))
+                item.status='generated';item.relative_path=relative;item.video_id=video.id;item.result_json=result;session.commit()
+        for _attempt in range(6):
+            try:
+                with factory() as session:
+                    _persist_success(session)
+                break
+            except Exception as _db_err:
+                if 'locked' not in str(_db_err).lower() or _attempt >= 5:
+                    raise
+                time.sleep(0.3 * (_attempt + 1))
         if sr_receipt and not is_seed:
             # Verification publication is separate from the already successful media result.
             # An unwritable proof file must not turn an existing valid version into "failed".
@@ -458,9 +467,19 @@ def run_render(settings, factory, identifier,gpu_release_evidence=None):
             preserved=safe_media_path(settings.media_root,snapshot['source_relative_path'],must_exist=True)
             preserved=hashlib.sha256(preserved.read_bytes()).hexdigest()==snapshot['source_sha256']
         except Exception:preserved=False
-        with factory() as session:
-            item=session.get(QualityRender,identifier);item.status='queued' if getattr(exc,'native_deferred',False) else 'unknown' if getattr(exc,'native_unknown',False) else 'failed';item.error_message=str(exc)[:2400]
-            item.result_json={'elapsed_seconds':time.monotonic()-started,'source_preserved':preserved,'source_not_modified_by_worker':True,'failure_type':type(exc).__name__};session.commit()
+        def _persist_failure(session):
+                item=session.get(QualityRender,identifier);item.status='queued' if getattr(exc,'native_deferred',False) else 'unknown' if getattr(exc,'native_unknown',False) else 'failed';item.error_message=str(exc)[:2400]
+                item.result_json={'elapsed_seconds':time.monotonic()-started,'source_preserved':preserved,'source_not_modified_by_worker':True,'failure_type':type(exc).__name__};session.commit()
+        for _attempt in range(6):
+            try:
+                with factory() as session:
+                    _persist_failure(session)
+                break
+            except Exception as _db_err:
+                if 'locked' not in str(_db_err).lower() or _attempt >= 5:
+                    logging.getLogger(__name__).exception('Failed persisting quality failure status')
+                    break
+                time.sleep(0.3 * (_attempt + 1))
 
 def recover_interrupted_quality(factory):
     # Previous local process termination is a known encoding interruption, never an AI retry.
