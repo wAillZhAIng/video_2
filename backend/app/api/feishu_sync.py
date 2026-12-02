@@ -181,3 +181,8 @@ def bridge_download_item(item_id: str, request: Request, session: Session = Depe
 @router.post("/bridge/download/{batch_id}/complete")
 def bridge_download_complete(batch_id: str, payload: dict[str, Any], session: Session = Depends(get_db)):
     return svc.complete_download_batch(session, batch_id, payload)
+
+
+@router.post("/bridge/qa/report")
+def bridge_qa_report(payload: dict[str, Any], session: Session = Depends(get_db)):
+    return svc.report_bridge_qa_result(session, payload)

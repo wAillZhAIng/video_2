@@ -112,3 +112,24 @@ class FeishuGenerationQueueItem(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class FeishuRepairItem(Base):
+    """Low-priority single-shot repair item scheduled via WRR (4:1) + Max-Age Aging."""
+    __tablename__ = "feishu_repair_items"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: _id("frp"))
+    batch_id: Mapped[str] = mapped_column(ForeignKey("feishu_generation_batches.id"), index=True)
+    queue_item_id: Mapped[str] = mapped_column(ForeignKey("feishu_generation_queue_items.id"), index=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    shot_ids_json: Mapped[list[str]] = mapped_column(JSON, default=list)
+    strategy: Mapped[str] = mapped_column(String(64), default="quality20_or_strip_ref")
+    reason: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(32), default="queued", index=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0)
+    studio_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    output_relative_path: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

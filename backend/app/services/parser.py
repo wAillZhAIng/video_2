@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import re
+import math
 from dataclasses import asdict, dataclass
+from app.services.resilience import strip_global_schedule_noise
 
 
 SHOT_HEADER = re.compile(
@@ -122,6 +124,8 @@ class _HeaderSpec:
     title: str
     duration_seconds: float
     inline_body: str = ""
+    source_start_seconds: float | None = None
+    source_end_seconds: float | None = None
 
 
 @dataclass(slots=True)
@@ -184,7 +188,11 @@ def _match_shot_header(line: str) -> _HeaderSpec | None:
                 inline_body = rest
             else:
                 title = rest
-        return _HeaderSpec(order=order, title=title, duration_seconds=duration, inline_body=inline_body)
+        src_s = float(m_paren.group(2)) if m_paren.group(2) is not None else None
+        src_e = float(m_paren.group(3)) if m_paren.group(3) is not None else None
+        if src_s is not None and src_e is not None and src_e <= src_s:
+            src_s, src_e = None, None
+        return _HeaderSpec(order=order, title=title, duration_seconds=duration, inline_body=inline_body, source_start_seconds=src_s, source_end_seconds=src_e)
 
     m_colon = _SHOT_COLON_FIRST.match(candidate)
     if m_colon:
@@ -192,21 +200,30 @@ def _match_shot_header(line: str) -> _HeaderSpec | None:
         tail = (m_colon.group(2) or "").strip()
         duration = 5.0
         inline_body = ""
+        src_s: float | None = None
+        src_e: float | None = None
         m_trail = _TRAILING_TIME_PAREN.search(tail)
         if m_trail:
             duration = _compute_duration(m_trail.group(1), m_trail.group(2), m_trail.group(3))
+            if m_trail.group(1) is not None and m_trail.group(2) is not None:
+                a_v, b_v = float(m_trail.group(1)), float(m_trail.group(2))
+                if b_v > a_v:
+                    src_s, src_e = a_v, b_v
             tail = tail[: m_trail.start()].strip()
         else:
             m_lead = _LEADING_TIME_RANGE.match(tail)
             if m_lead:
                 duration = _compute_duration(m_lead.group(1), m_lead.group(2), None)
+                a_v, b_v = float(m_lead.group(1)), float(m_lead.group(2))
+                if b_v > a_v:
+                    src_s, src_e = a_v, b_v
                 tail = (m_lead.group(3) or "").strip()
         if tail and (len(tail) > 36 and any(p in tail for p in ("。", "；", "，"))):
             inline_body = tail
             title = f"镜头 {order}"
         else:
             title = tail or f"分镜 {order}"
-        return _HeaderSpec(order=order, title=title, duration_seconds=duration, inline_body=inline_body)
+        return _HeaderSpec(order=order, title=title, duration_seconds=duration, inline_body=inline_body, source_start_seconds=src_s, source_end_seconds=src_e)
 
     return None
 
@@ -301,7 +318,7 @@ class ScriptParser:
 class DeterministicScriptParser(ScriptParser):
     """Rule-based parser that remains usable without a text model."""
 
-    def parse(self, raw_text: str) -> dict:
+    def parse(self, raw_text: str, *, max_shot_seconds: float | None = None, target_subshot_seconds: float = 5.0) -> dict:
         text = raw_text.replace("\r\n", "\n").replace("\r", "\n").strip()
         if not text:
             raise ValueError("脚本文本为空")
@@ -349,23 +366,44 @@ class DeterministicScriptParser(ScriptParser):
             metadata, global_context, global_negative, aspect_ratio = {}, "", "", "9:16"
             blocks = self._fallback_blocks(text)
 
-        shots = [
-            self._parse_block(
+        clean_global_context = strip_global_schedule_noise(global_context)
+        shot_dicts = []
+        shot_time_ranges = []
+        for i, (header, block_lines) in enumerate(blocks):
+            shot = self._parse_block(
                 header,
                 block_lines,
                 i + 1,
-                global_context=global_context,
+                global_context=clean_global_context,
                 global_negative=global_negative,
                 aspect_ratio=aspect_ratio,
             )
-            for i, (header, block_lines) in enumerate(blocks)
-        ]
+            shot_dicts.append(asdict(shot))
+            tr = (
+                [header.source_start_seconds, header.source_end_seconds]
+                if header.source_start_seconds is not None and header.source_end_seconds is not None
+                else None
+            )
+            shot_time_ranges.append(tr)
+
+        warnings = [] if has_explicit_headers else ["未发现明确分镜标记，已按段落规则拆分"]
+        if max_shot_seconds is not None and max_shot_seconds > 0:
+            shot_dicts, shot_time_ranges, split_count = enforce_max_shot_duration(
+                shot_dicts,
+                shot_time_ranges,
+                max_seconds=float(max_shot_seconds),
+                target_seconds=float(target_subshot_seconds),
+            )
+            if split_count:
+                warnings.append(f"已自动将 {split_count} 个超长分镜拆分为 <= {max_shot_seconds:g}s 子镜")
+
         return {
             "parser": "deterministic-v1",
             "title": metadata.get("项目标题", "未命名项目"),
             "metadata": metadata,
-            "shots": [asdict(shot) for shot in shots],
-            "warnings": [] if has_explicit_headers else ["未发现明确分镜标记，已按段落规则拆分"],
+            "shots": shot_dicts,
+            "shot_time_ranges": shot_time_ranges,
+            "warnings": warnings,
         }
 
     def _fallback_blocks(self, text: str) -> list[tuple[_HeaderSpec, list[str]]]:
@@ -481,3 +519,54 @@ class DeterministicScriptParser(ScriptParser):
     @staticmethod
     def _first_match(text: str, candidates: list[str]) -> str:
         return next((candidate for candidate in candidates if candidate in text), "")
+
+
+def enforce_max_shot_duration(
+    shots: list[dict],
+    time_ranges: list[list[float] | None] | None = None,
+    *,
+    max_seconds: float = 8.0,
+    target_seconds: float = 5.0,
+) -> tuple[list[dict], list[list[float] | None], int]:
+    """Deterministically subdivide any shot exceeding `max_seconds` into H3-safe sub-shots."""
+    safe_max = max(2.0, float(max_seconds))
+    safe_target = max(2.0, min(float(target_seconds), safe_max))
+    ranges = list(time_ranges) if time_ranges is not None else [None] * len(shots)
+    while len(ranges) < len(shots):
+        ranges.append(None)
+
+    out_shots: list[dict] = []
+    out_ranges: list[list[float] | None] = []
+    split_count = 0
+
+    for idx, shot in enumerate(shots):
+        dur = float(shot.get("duration_seconds") or 5.0)
+        tr = ranges[idx]
+        if dur <= safe_max + 1e-6:
+            cloned = dict(shot)
+            cloned["order"] = len(out_shots) + 1
+            out_shots.append(cloned)
+            out_ranges.append(tr)
+            continue
+
+        split_count += 1
+        parts = max(2, math.ceil(dur / safe_target))
+        sub_dur = round(dur / parts, 2)
+        while sub_dur > safe_max + 1e-6:
+            parts += 1
+            sub_dur = round(dur / parts, 2)
+
+        for part_i in range(parts):
+            cloned = dict(shot)
+            cloned["order"] = len(out_shots) + 1
+            base_title = str(shot.get("scene_title") or f"镜头 {idx + 1}").strip()
+            cloned["scene_title"] = f"{base_title} ({part_i + 1}/{parts})"[:180]
+            cloned["duration_seconds"] = round(dur - sub_dur * (parts - 1), 2) if part_i == parts - 1 else sub_dur
+            out_shots.append(cloned)
+            if tr and len(tr) == 2 and tr[1] > tr[0]:
+                span = (tr[1] - tr[0]) / parts
+                out_ranges.append([round(tr[0] + part_i * span, 3), round(tr[0] + (part_i + 1) * span, 3)])
+            else:
+                out_ranges.append(None)
+
+    return out_shots, out_ranges, split_count

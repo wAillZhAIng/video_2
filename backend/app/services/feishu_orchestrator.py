@@ -19,6 +19,7 @@ from app.models.feishu import (
     FeishuBridgeHeartbeat,
     FeishuGenerationBatch,
     FeishuGenerationQueueItem,
+    FeishuRepairItem,
     FeishuSyncJob,
     FeishuSyncRecord,
 )
@@ -38,6 +39,7 @@ logger = logging.getLogger(__name__)
 BRIDGE_ONLINE_TTL_SECONDS = 60
 TERMINAL_SYNC_STATUSES = {"completed", "failed", "cancelled"}
 TERMINAL_BATCH_STATUSES = {"archived", "failed", "cancelled"}
+_WRR_NORMAL_STREAK = 0
 TERMINAL_ITEM_STATUSES = {"completed", "failed", "cancelled"}
 
 
@@ -332,7 +334,32 @@ def mint_bridge_token(session: Session) -> dict[str, Any]:
     }
 
 
+SYNC_HEARTBEAT_STALE_SECONDS = 180
+
+
 def claim_next_sync_job(session: Session) -> dict[str, Any] | None:
+    from datetime import timedelta
+    stale_cutoff = utcnow() - timedelta(seconds=SYNC_HEARTBEAT_STALE_SECONDS)
+    stale_jobs = list(
+        session.scalars(
+            select(FeishuSyncJob)
+            .where(
+                FeishuSyncJob.status.in_(["claimed", "downloading", "analyzing", "writing_feishu"]),
+                FeishuSyncJob.updated_at < stale_cutoff,
+            )
+        )
+    )
+    for sj in stale_jobs:
+        sj.status = "queued"
+        prog = dict(sj.progress_json or {})
+        logs = list(prog.get("logs") or [])
+        logs.append(f"[{utcnow().strftime('%H:%M:%S')}] 检测到本机桥接心跳超时（>{SYNC_HEARTBEAT_STALE_SECONDS}s），已自动释放任务等待断点续领")
+        prog["logs"] = logs[-120:]
+        prog["current_stage"] = "桥接断线超时，等待重新认领续传…"
+        sj.progress_json = prog
+    if stale_jobs:
+        session.commit()
+
     job = session.scalar(
         select(FeishuSyncJob)
         .where(FeishuSyncJob.status == "queued")
@@ -376,6 +403,7 @@ def update_sync_progress(session: Session, job_id: str, payload: dict[str, Any])
         logs.append(f"[{utcnow().strftime('%H:%M:%S')}] {payload['log']}")
         prog["logs"] = logs[-120:]
     job.progress_json = prog
+    job.updated_at = utcnow()
     session.commit()
     return sync_job_dto(job)
 
@@ -816,7 +844,7 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
     if audio_mode not in {"ambient_only", "mute", "auto"}:
         audio_mode = "ambient_only"
 
-    parsed = DeterministicScriptParser().parse(item.script_text)
+    parsed = DeterministicScriptParser().parse(item.script_text, max_shot_seconds=8.0, target_subshot_seconds=5.0)
     if not parsed.get("shots"):
         raise AppError(422, "feishu_script_no_shots", f"{item.script_column} 无法解析出分镜，请检查脚本格式")
 
@@ -846,8 +874,9 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
     session.add(script)
     session.flush()
 
+    parsed_ranges = list(parsed.get("shot_time_ranges") or [])
     shots: list[m.StoryboardShot] = []
-    for s_item in parsed["shots"]:
+    for idx_s, s_item in enumerate(parsed["shots"]):
         shot = m.StoryboardShot(project_id=project.id, **s_item)
         session.add(shot)
         session.flush()
@@ -861,7 +890,11 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
         )
         session.add(scene)
         session.flush()
-        session.add(m.ShotDetail(shot_id=shot.id, scene_id=scene.id, source_json={"script_revision_id": script.id}))
+        detail_src: dict[str, Any] = {"script_revision_id": script.id}
+        tr = parsed_ranges[idx_s] if idx_s < len(parsed_ranges) else None
+        if tr and len(tr) == 2 and tr[1] > tr[0]:
+            detail_src["production"] = {"source_time_range": [float(tr[0]), float(tr[1])]}
+        session.add(m.ShotDetail(shot_id=shot.id, scene_id=scene.id, source_json=detail_src))
         shots.append(shot)
     session.flush()
 
@@ -1038,13 +1071,46 @@ def advance_feishu_queue_once(session: Session, settings) -> bool:
     if changed:
         session.commit()
 
-    # 3. Start next queued item if nothing is actively running in Feishu queue
+    # 2b. Reconcile any currently running repair item
+    running_repairs = list(
+        session.scalars(select(FeishuRepairItem).where(FeishuRepairItem.status == "running"))
+    )
+    for rep in running_repairs:
+        run = session.get(m.StudioRun, rep.studio_run_id) if rep.studio_run_id else None
+        if not run:
+            rep.status = "failed"
+            rep.error_message = "关联的重修制作任务丢失"
+            rep.finished_at = utcnow()
+            changed = True
+            continue
+        if run.status == "completed":
+            out_rel = _resolve_project_final_video_path(session, rep.project_id, rep.studio_run_id)
+            rep.output_relative_path = out_rel
+            rep.status = "completed"
+            rep.finished_at = utcnow()
+            q_item = session.get(FeishuGenerationQueueItem, rep.queue_item_id)
+            if q_item and out_rel:
+                q_item.output_relative_path = out_rel
+                q_item.archived_local_path = None  # trigger automatic re-download of repaired video
+            changed = True
+        elif run.status in (RUN_TERMINAL | {"exceptions"}):
+            rep.status = "failed"
+            rep.error_message = f"单镜重修任务以状态 {run.status} 结束"
+            rep.finished_at = utcnow()
+            changed = True
+    if changed:
+        session.commit()
+
+    # 3. Start next slot using WRR (Normal 4 : Repair 1) + 60m Max-Age Aging
     still_running = session.scalar(
         select(FeishuGenerationQueueItem.id).where(FeishuGenerationQueueItem.status == "running").limit(1)
+    ) or session.scalar(
+        select(FeishuRepairItem.id).where(FeishuRepairItem.status == "running").limit(1)
     )
     if still_running:
         return changed
 
+    queued_normals: list[tuple[FeishuGenerationBatch, FeishuGenerationQueueItem]] = []
     for batch in active_batches:
         if batch.status not in ("queued", "running"):
             continue
@@ -1054,8 +1120,46 @@ def advance_feishu_queue_once(session: Session, settings) -> bool:
             .order_by(FeishuGenerationQueueItem.order_index, FeishuGenerationQueueItem.created_at)
             .limit(1)
         )
-        if not next_item:
-            continue
+        if next_item:
+            queued_normals.append((batch, next_item))
+            break
+
+    queued_repairs = list(
+        session.scalars(
+            select(FeishuRepairItem)
+            .where(FeishuRepairItem.status == "queued")
+            .order_by(FeishuRepairItem.created_at.asc())
+            .limit(5)
+        )
+    )
+
+    from app.services.resilience import pick_next_weighted_slot
+    global _WRR_NORMAL_STREAK
+    lane, chosen, new_streak = pick_next_weighted_slot(
+        normal_items=queued_normals,
+        repair_items=queued_repairs,
+        normal_streak=_WRR_NORMAL_STREAK,
+        normal_weight=4,
+        max_repair_wait_seconds=3600.0,
+    )
+    _WRR_NORMAL_STREAK = new_streak
+
+    if lane == "repair" and chosen is not None:
+        try:
+            _start_repair_item(session, settings, chosen)
+        except Exception as exc:
+            logger.exception("Feishu repair item %s failed to start", chosen.id)
+            session.rollback()
+            fresh = session.get(FeishuRepairItem, chosen.id)
+            if fresh:
+                fresh.status = "failed"
+                fresh.error_message = str(exc)[:500]
+                fresh.finished_at = utcnow()
+                session.commit()
+        return True
+
+    if lane == "normal" and chosen is not None:
+        batch, next_item = chosen
         try:
             _prepare_and_start_queue_item(session, settings, batch, next_item)
         except Exception as exc:
@@ -1221,3 +1325,117 @@ def complete_download_batch(session: Session, batch_id: str, payload: dict[str, 
                 batch.error_message = str(payload.get("error_message") or "本地下载归档失败")
     session.commit()
     return batch_dto(session, batch)
+
+
+def _start_repair_item(session: Session, settings, rep: FeishuRepairItem) -> None:
+    """Execute a targeted single-shot repair (strip conflicting ref_video + re-assemble) without rerunning clean shots."""
+    from app.schemas_studio import PipelineStart
+    from app.services.studio_pipeline import create_pipeline
+
+    batch = session.get(FeishuGenerationBatch, rep.batch_id)
+    opts = dict((batch.options_json if batch else None) or {})
+    audio_mode = str(opts.get("audio_mode") or "ambient_only")
+    shot_ids = list(rep.shot_ids_json or [])
+    if not shot_ids:
+        shot_ids = [
+            s.id
+            for s in session.scalars(
+                select(m.StoryboardShot)
+                .where(m.StoryboardShot.project_id == rep.project_id)
+                .order_by(m.StoryboardShot.order.asc())
+            )
+        ]
+
+    # Strip conflicting reference video on failed shots so H3 relies purely on product <Picture> refs
+    overrides = {sid: [] for sid in shot_ids}
+    start_payload = PipelineStart(
+        dialogue_audio_policy="skip" if audio_mode == "mute" else "auto",
+        assembly_audio_policy="mute" if audio_mode == "mute" else "preserve",
+        automatic_draft_assembly=False,
+        automatic_final_assembly=True,
+        quality=opts.get("quality"),
+        allow_cloud_costs=False,
+        allow_paid_fallback=False,
+        width=int(opts.get("width") or 576),
+        height=int(opts.get("height") or 1024),
+        max_retries=2,
+        force_shot_ids=shot_ids,
+        shot_reference_video_overrides=overrides,
+    )
+    run = create_pipeline(session, settings, rep.project_id, start_payload)
+    rep.studio_run_id = run.id
+    rep.attempt_count = int(rep.attempt_count or 0) + 1
+    rep.status = "running"
+    session.commit()
+
+
+def report_bridge_qa_result(session: Session, payload: dict[str, Any]) -> dict[str, Any]:
+    """Record asynchronous Windows-side VLM QA result and enqueue <=1 targeted repair on FAIL."""
+    queue_item_id = str(payload.get("queue_item_id") or "").strip()
+    qa_status = str(payload.get("status") or "qa_skipped").strip().lower()
+    reason = str(payload.get("reason") or "")[:500]
+    failed_orders = [int(x) for x in (payload.get("failed_shot_orders") or []) if str(x).isdigit()]
+
+    item = session.get(FeishuGenerationQueueItem, queue_item_id)
+    if not item:
+        raise AppError(404, "feishu_queue_item_missing", "对应的飞书生成队列条目不存在")
+
+    existing_repairs = list(
+        session.scalars(
+            select(FeishuRepairItem).where(FeishuRepairItem.queue_item_id == item.id)
+        )
+    )
+    session.add(
+        m.AuditEvent(
+            object_type="feishu_queue_item",
+            object_id=item.id,
+            action=f"vlm_qa_{qa_status}",
+            details_json={"status": qa_status, "reason": reason, "failed_shot_orders": failed_orders},
+        )
+    )
+
+    if qa_status != "failed" or not item.project_id:
+        session.commit()
+        return {"ok": True, "action": qa_status, "repair_enqueued": False, "isolate_needs_review": False}
+
+    # Hard cap: at most 1 automatic repair attempt per queue item
+    if len(existing_repairs) >= 1:
+        session.commit()
+        return {"ok": True, "action": "max_repairs_reached", "repair_enqueued": False, "isolate_needs_review": True}
+
+    project_shots = list(
+        session.scalars(
+            select(m.StoryboardShot)
+            .where(m.StoryboardShot.project_id == item.project_id)
+            .order_by(m.StoryboardShot.order.asc())
+        )
+    )
+    if failed_orders:
+        target_shot_ids = [s.id for s in project_shots if s.order in failed_orders]
+    else:
+        # Default to tail shots (>15s region) or last 2 shots if specific order unspecified
+        target_shot_ids = [s.id for s in project_shots[-2:]] if project_shots else []
+
+    if not target_shot_ids:
+        session.commit()
+        return {"ok": True, "action": "no_shots_to_repair", "repair_enqueued": False, "isolate_needs_review": True}
+
+    rep = FeishuRepairItem(
+        batch_id=item.batch_id,
+        queue_item_id=item.id,
+        project_id=item.project_id,
+        shot_ids_json=target_shot_ids,
+        strategy="strip_ref_video_targeted",
+        reason=reason or "VLM 视觉质检发现产品畸变或穿模",
+        status="queued",
+    )
+    session.add(rep)
+    session.commit()
+    return {
+        "ok": True,
+        "action": "repair_enqueued",
+        "repair_enqueued": True,
+        "repair_item_id": rep.id,
+        "target_shot_ids": target_shot_ids,
+        "isolate_needs_review": False,
+    }

@@ -16,13 +16,17 @@ Responsibilities:
 """
 from __future__ import annotations
 
+import base64
 import json
+import math
 import os
+import queue
 import re
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime
@@ -41,6 +45,12 @@ SSH_LOCAL_PORT = int(os.getenv("VAST_LOCAL_PORT", "18767"))
 SSH_REMOTE_PORT = int(os.getenv("VAST_REMOTE_PORT", "18767"))
 ENDPOINT_FILE = SYNC_DIR_DEFAULT / ".antigravity_endpoint.json"
 CONFIG_FILE = SYNC_DIR_DEFAULT / "bridge_config.json"
+TUNNEL_TARGET_FILE = SYNC_DIR_DEFAULT / "tunnel_target.json"
+VLM_QA_CONFIG_FILE = SYNC_DIR_DEFAULT / "vlm_qa_config.json"
+WORK_STATE_DIR = SYNC_DIR_DEFAULT / "work"
+MAX_SHOT_SECONDS_HARD = 8.0
+TARGET_SUBSHOT_SECONDS = 5.0
+VLM_QA_TIMEOUT_SECONDS = 15.0
 
 CODEX_CANDIDATES = [
     os.getenv("CODEX_BIN", ""),
@@ -199,6 +209,22 @@ def resolve_columns(fields: list[dict[str, Any]], cfg: dict[str, Any]) -> dict[s
     }
 
 
+def load_tunnel_target() -> tuple[str, str, int, int]:
+    """Load SSH host/port dynamically from tunnel_target.json so Vast restarts only update 1 JSON."""
+    host, port, lport, rport = SSH_HOST, str(SSH_PORT), SSH_LOCAL_PORT, SSH_REMOTE_PORT
+    if TUNNEL_TARGET_FILE.is_file():
+        try:
+            data = json.loads(TUNNEL_TARGET_FILE.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict):
+                host = str(data.get("ssh_host") or host).strip()
+                port = str(data.get("ssh_port") or port).strip()
+                lport = int(data.get("local_port") or lport)
+                rport = int(data.get("remote_port") or rport)
+        except Exception:
+            pass
+    return host, port, lport, rport
+
+
 class SSHTunnel:
     def __init__(self) -> None:
         self.proc: subprocess.Popen | None = None
@@ -215,17 +241,18 @@ class SSHTunnel:
             return False
         if not VIDEO2_API_URL.startswith(("http://127.0.0.1:", "http://localhost:")):
             return False
-        log(f"Starting SSH tunnel to {SSH_HOST}:{SSH_PORT} (localhost:{SSH_LOCAL_PORT} -> 127.0.0.1:{SSH_REMOTE_PORT})")
+        host, port, lport, rport = load_tunnel_target()
+        log(f"Starting SSH tunnel to {host}:{port} (localhost:{lport} -> 127.0.0.1:{rport})")
         cmd = [
             "ssh",
             "-N",
-            "-L", f"{SSH_LOCAL_PORT}:127.0.0.1:{SSH_REMOTE_PORT}",
-            "-p", str(SSH_PORT),
+            "-L", f"{lport}:127.0.0.1:{rport}",
+            "-p", str(port),
             "-o", "BatchMode=yes",
             "-o", "ServerAliveInterval=30",
             "-o", "ServerAliveCountMax=3",
             "-o", "ExitOnForwardFailure=yes",
-            SSH_HOST,
+            host,
         ]
         self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(15):
@@ -403,7 +430,8 @@ def build_agent_prompt(
 
 【输出格式要求（极其重要）】
 1. 必须生成 **恰好 {script_count} 份彼此不同的分镜脚本**，分别对应飞书列：{', '.join(script_cols)}。
-2. 每份脚本文本必须直接适配 video_2 分镜解析器，采用清晰分段的分镜格式（包含全局设定与 `镜头1（0-5秒）`、`镜头2（5-10秒）`...，每镜明确画面主体、动作轨迹、运镜、光线、产品一致性细节与音效）。
+2. 每份脚本文本必须直接适配 video_2 分镜解析器，采用清晰分段的分镜格式（包含简短全局风格与 `镜头1（0-4秒）`、`镜头2（4-8秒）`...，每镜明确画面主体、动作轨迹、运镜、光线、产品一致性细节与同步音效）。
+3. **单镜时长硬红线（防止 MiniMax H3 超过 15 秒畸变穿模）**：每个镜头时长必须控制在 **2～6 秒，严禁任何单镜超过 8 秒**！若参考原视频存在超过 8 秒的长镜头，必须按动作节拍拆分为多个连续的 3～5 秒子镜，并标注各自精确起止秒数（如 `镜头1（0-4秒）`、`镜头2（4-8秒）`）；禁止把全片切换时间表写进单个镜头正文中。
 {delivery_rule}
 """
 
@@ -449,7 +477,7 @@ def build_antigravity_batch_prompt(
 
 【输出格式与零阻塞执行规则（极其重要）】
 1. **严格逐条执行（固定单会话）**：不要新建其他对话，不要把多条记录合并进同一个 JSON。每条记录必须生成 **恰好 {script_count} 份彼此不同的分镜脚本**，分别对应飞书列：{', '.join(script_cols)}。
-2. 每份脚本文本必须直接适配 video_2 分镜解析器，采用清晰分段的分镜格式（包含全局设定与 `镜头1（0-5秒）`、`镜头2（5-10秒）`...，每镜明确画面主体、动作轨迹、运镜、光线、产品一致性细节与音效）。
+2. 每份脚本文本必须直接适配 video_2 分镜解析器，采用清晰分段的分镜格式（包含简短全局风格与 `镜头1（0-4秒）`、`镜头2（4-8秒）`...，每镜明确画面主体、动作轨迹、运镜、光线、产品一致性细节与同步音效）。**硬红线：每个单镜时长必须在 2～6 秒内，绝不超过 8 秒**；遇到 >8 秒连续长镜必须按动作拆分为多个 3～5 秒子镜，并标注精确起止时间段。
 3. **零审批阻塞规则**：
    - 每条记录的 `rea-video decompose` 已提前跑完，结果位于各自的 `rea_out` 目录（`VIDEO.md`、`video/*.md`、`video/shots/*.md`、`storyboard.jpg`、`shots/shot_*.jpg`），请**只使用 `read_file`** 查看这些资料与参考图；
    - **禁止调用 `run_command`**；
@@ -633,6 +661,75 @@ def _parse_codex_jsonl_stdout(stdout: str) -> tuple[str | None, str]:
     return thread_id, last_agent_text
 
 
+_BRIDGE_SHOT_RANGE_RE = re.compile(
+    r"^(\s*(?:#{1,6}\s*|\*\*)?(?:分镜|镜头)\s*)(\d+)(\s*[（(]\s*)(\d+(?:\.\d+)?)\s*(?:秒|s|S)?\s*[-–—~～到至]\s*(\d+(?:\.\d+)?)\s*(?:秒|s|S)?(\s*[)）])(.*)$"
+)
+
+
+def normalize_script_shot_durations(
+    text: str,
+    *,
+    max_seconds: float = MAX_SHOT_SECONDS_HARD,
+    target_seconds: float = TARGET_SUBSHOT_SECONDS,
+) -> str:
+    """Deterministically subdivide any shot header spanning > max_seconds into <= max_seconds sub-shots."""
+    raw = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = raw.split("\n")
+    blocks: list[tuple[re.Match[str] | None, list[str]]] = []
+    preamble: list[str] = []
+    cur_match: re.Match[str] | None = None
+    cur_lines: list[str] = []
+    for line in lines:
+        m = _BRIDGE_SHOT_RANGE_RE.match(line)
+        if m:
+            if cur_match is not None:
+                blocks.append((cur_match, cur_lines))
+            cur_match = m
+            cur_lines = []
+        elif cur_match is not None:
+            cur_lines.append(line)
+        else:
+            preamble.append(line)
+    if cur_match is not None:
+        blocks.append((cur_match, cur_lines))
+    if not blocks:
+        return text
+
+    needs_split = False
+    for m, _ in blocks:
+        assert m is not None
+        if float(m.group(5)) - float(m.group(4)) > max_seconds + 1e-6:
+            needs_split = True
+            break
+    if not needs_split:
+        return text
+
+    out_lines = list(preamble)
+    next_order = 1
+    for m, body_lines in blocks:
+        assert m is not None
+        prefix, _, lparen, s_str, e_str, rparen, tail = m.groups()
+        start_t, end_t = float(s_str), float(e_str)
+        dur = end_t - start_t
+        if dur <= max_seconds + 1e-6:
+            out_lines.append(f"{prefix}{next_order}{lparen}{start_t:g}-{end_t:g}秒{rparen}{tail}")
+            out_lines.extend(body_lines)
+            next_order += 1
+            continue
+        parts = max(2, math.ceil(dur / target_seconds))
+        while (dur / parts) > max_seconds + 1e-6:
+            parts += 1
+        step = dur / parts
+        for i in range(parts):
+            sub_s = round(start_t + i * step, 1)
+            sub_e = round(end_t if i == parts - 1 else start_t + (i + 1) * step, 1)
+            sub_tail = f"{tail}（拆分段 {i + 1}/{parts}）" if tail.strip() else f"（拆分段 {i + 1}/{parts}）"
+            out_lines.append(f"{prefix}{next_order}{lparen}{sub_s:g}-{sub_e:g}秒{rparen}{sub_tail}")
+            out_lines.extend(body_lines)
+            next_order += 1
+    return "\n".join(out_lines)
+
+
 def parse_scripts_output(output_json_path: Path, fallback_text: str, script_cols: list[str], raw_obj: dict[str, Any] | None = None) -> tuple[str, list[dict[str, Any]]]:
     if raw_obj is None:
         if output_json_path.is_file():
@@ -652,6 +749,7 @@ def parse_scripts_output(output_json_path: Path, fallback_text: str, script_cols
         else:
             txt = ""
         if txt:
+            txt = normalize_script_shot_durations(txt, max_seconds=MAX_SHOT_SECONDS_HARD, target_seconds=TARGET_SUBSHOT_SECONDS)
             out.append({"index": i, "column": col, "text": txt})
     if not out:
         raise RuntimeError("生成的脚本列表为空")
@@ -918,6 +1016,47 @@ def post_progress(job_id: str, **kwargs: Any) -> None:
         log(f"Progress update warning: {exc}")
 
 
+class SyncCheckpoint:
+    """Persistent atomic checkpoint for sync jobs (survives bridge crashes, disconnects, and Codex timeouts)."""
+
+    def __init__(self, sync_root: Path, job_id: str) -> None:
+        self.path = sync_root / "work" / safe_name(job_id, "job") / "checkpoint.json"
+        self.data: dict[str, Any] = {"job_id": job_id, "codex_thread_id": None, "antigravity_conv_id": None, "records": {}}
+        if self.path.is_file():
+            try:
+                loaded = json.loads(self.path.read_text(encoding="utf-8-sig"))
+                if isinstance(loaded, dict):
+                    self.data.update(loaded)
+                    if not isinstance(self.data.get("records"), dict):
+                        self.data["records"] = {}
+            except Exception:
+                pass
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(self.path)
+
+    def set_codex_thread(self, tid: str | None) -> None:
+        if tid and tid != self.data.get("codex_thread_id"):
+            self.data["codex_thread_id"] = tid
+            self.save()
+
+    def get_codex_thread(self) -> str | None:
+        tid = self.data.get("codex_thread_id")
+        return str(tid).strip() if tid else None
+
+    def mark_stage(self, rid: str, stage: str) -> None:
+        rec_state = self.data["records"].setdefault(rid, {})
+        rec_state[stage] = True
+        rec_state["updated_at"] = datetime.now().isoformat()
+        self.save()
+
+    def has_stage(self, rid: str, stage: str) -> bool:
+        return bool((self.data["records"].get(rid) or {}).get(stage))
+
+
 def process_sync_job(claimed: dict[str, Any]) -> None:
     job = claimed["job"]
     job_id = job["id"]
@@ -933,6 +1072,19 @@ def process_sync_job(claimed: dict[str, Any]) -> None:
     force_rerun = bool(job.get("force_rerun"))
     sync_root = Path(cfg.get("local_sync_dir") or str(SYNC_DIR_DEFAULT))
     sync_root.mkdir(parents=True, exist_ok=True)
+    checkpoint = SyncCheckpoint(sync_root, job_id)
+
+    stop_sync_hb = threading.Event()
+
+    def _sync_hb_loop() -> None:
+        while not stop_sync_hb.wait(45.0):
+            try:
+                post_progress(job_id)
+            except Exception:
+                pass
+
+    hb_thread = threading.Thread(target=_sync_hb_loop, name=f"sync-hb-{job_id[-6:]}", daemon=True)
+    hb_thread.start()
 
     try:
         post_progress(job_id, status="downloading", current_stage="正在读取飞书多维表格字段并校验脚本列…", log="连接飞书多维表格，检查列结构")
@@ -966,6 +1118,7 @@ def process_sync_job(claimed: dict[str, Any]) -> None:
             )
             update_fields = {s["column"]: s["text"] for s in scripts}
             feishu_update_record(api_base, token, app_token, table_id, rid_w, update_fields)
+            checkpoint.mark_stage(rid_w, "feishu_written")
             video2_post(
                 f"/api/feishu/bridge/sync/{job_id}/record-complete",
                 json_body={
@@ -980,12 +1133,17 @@ def process_sync_job(claimed: dict[str, Any]) -> None:
                 timeout=30.0,
                 retries=4,
             )
+            checkpoint.mark_stage(rid_w, "server_ack")
             processed += 1
             post_progress(job_id, processed_records=processed, log=f"已完成行 {rid_w}（{prod_w}），{len(scripts)} 份脚本已回写飞书")
 
         # Phase 1: Download & upload all media, reuse finished rows, pre-run rea-video decompose
         for rec in records:
             rid = str(rec.get("record_id") or "")
+            if checkpoint.has_stage(rid, "server_ack") and not force_rerun:
+                processed += 1
+                post_progress(job_id, processed_records=processed, log=f"断点续传跳过已完成行 {rid}")
+                continue
             fdict = rec.get("fields") or {}
             product_name = extract_cell_text(fdict.get(cols["col_product_name"])) or f"产品_{rid[-6:]}"
             task_name = extract_cell_text(fdict.get(cols["col_task_name"])) or product_name
@@ -1119,7 +1277,7 @@ def process_sync_job(claimed: dict[str, Any]) -> None:
                     on_row_ready=lambda row, summary, scripts: _writeback_row(row, summary, scripts, engine_used="antigravity"),
                 )
             else:
-                batch_codex_thread_id: str | None = None
+                batch_codex_thread_id: str | None = checkpoint.get_codex_thread()
                 for idx, row in enumerate(pending_rows, start=1):
                     rid = row["rid"]
                     product_name = row["product_name"]
@@ -1156,12 +1314,15 @@ def process_sync_job(claimed: dict[str, Any]) -> None:
                         session_root=sync_root,
                         thread_id=batch_codex_thread_id,
                     )
-                    if new_tid and not batch_codex_thread_id:
+                    if new_tid:
+                        if not batch_codex_thread_id:
+                            post_progress(
+                                job_id,
+                                log=f"本批次固定使用单个 Codex 会话：{new_tid}（已落盘 checkpoint.json）",
+                            )
                         batch_codex_thread_id = new_tid
-                        post_progress(
-                            job_id,
-                            log=f"本批次固定使用单个 Codex 会话：{batch_codex_thread_id}（共 {len(pending_rows)} 条待解析）",
-                        )
+                        checkpoint.set_codex_thread(new_tid)
+                    checkpoint.mark_stage(rid, "scripts_ready")
                     _writeback_row(row, summary, scripts, engine_used="codex")
 
         video2_post(
@@ -1181,6 +1342,8 @@ def process_sync_job(claimed: dict[str, Any]) -> None:
             )
         except Exception as report_exc:
             log(f"Failed reporting sync error for {job_id}: {report_exc}")
+    finally:
+        stop_sync_hb.set()
 
 
 def process_download_batch(manifest: dict[str, Any]) -> None:
@@ -1265,6 +1428,14 @@ def process_download_batch(manifest: dict[str, Any]) -> None:
             size_mb = target_path.stat().st_size / (1024 * 1024)
             log(f"Archived -> {target_path} ({size_mb:.1f} MB)")
 
+            # Enqueue non-blocking out-of-band VLM QA (0ms block on download or GPU queue)
+            enqueue_async_vlm_qa(
+                queue_item_id=item_id,
+                video_path=target_path,
+                archive_root=archive_root,
+                product_folder=product_folder,
+            )
+
             # Report each completed item immediately so DB & UI update in real time
             try:
                 video2_post(
@@ -1306,6 +1477,158 @@ def process_download_batch(manifest: dict[str, Any]) -> None:
             )
         except Exception as report_exc:
             log(f"Failed reporting download error for {batch_id}: {report_exc}")
+
+
+_QA_QUEUE: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=200)
+_QA_WORKER_STARTED = False
+
+
+def _load_vlm_qa_config() -> dict[str, str] | None:
+    api_url = os.getenv("VLM_QA_API_URL", "").strip()
+    api_key = os.getenv("VLM_QA_API_KEY", "").strip()
+    model = os.getenv("VLM_QA_MODEL", "").strip()
+    if not api_url and VLM_QA_CONFIG_FILE.is_file():
+        try:
+            data = json.loads(VLM_QA_CONFIG_FILE.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict) and data.get("enabled", True):
+                api_url = str(data.get("api_url") or "").strip()
+                api_key = str(data.get("api_key") or "").strip()
+                model = str(data.get("model") or "").strip()
+        except Exception:
+            return None
+    if not api_url or not model:
+        return None
+    return {"api_url": api_url.rstrip("/"), "api_key": api_key, "model": model}
+
+
+def _extract_qa_contact_sheet(video_path: Path, out_jpg: Path) -> bool:
+    ffmpeg_bin = shutil.which("ffmpeg", path=build_tool_env().get("PATH"))
+    if not ffmpeg_bin or not video_path.is_file():
+        return False
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-i", str(video_path),
+                "-vf", "fps=1/3,scale=360:-1,tile=3x2",
+                "-frames:v", "1", "-q:v", "4", str(out_jpg),
+            ],
+            env=build_tool_env(),
+            capture_output=True,
+            timeout=10,
+        )
+        return proc.returncode == 0 and out_jpg.is_file() and out_jpg.stat().st_size > 1024
+    except Exception:
+        return False
+
+
+def _run_one_vlm_qa(task: dict[str, Any]) -> None:
+    cfg = _load_vlm_qa_config()
+    item_id = task["queue_item_id"]
+    video_path = Path(task["video_path"])
+    if not cfg:
+        return  # Unconfigured -> fail-open (qa_skipped), never touch archived video
+
+    qa_status = "qa_skipped"
+    reason = ""
+    failed_orders: list[int] = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="vlm_qa_") as td:
+            sheet = Path(td) / "sheet.jpg"
+            if not _extract_qa_contact_sheet(video_path, sheet):
+                return
+            img_b64 = base64.b64encode(sheet.read_bytes()).decode("ascii")
+            headers = {"Content-Type": "application/json"}
+            if cfg["api_key"]:
+                headers["Authorization"] = f"Bearer {cfg['api_key']}"
+            body = {
+                "model": cfg["model"],
+                "temperature": 0.0,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": (
+                                    "Inspect this 3x2 video frame grid for severe AI video defects ONLY: "
+                                    "product_geometry_broken, hand_clipping, severe_appearance_mismatch. "
+                                    'Reply strict JSON: {"passed": true|false, "reason": "...", "failed_shot_orders": []}'
+                                ),
+                            },
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
+                        ],
+                    }
+                ],
+            }
+            resp = httpx.post(
+                f"{cfg['api_url']}/chat/completions" if not cfg["api_url"].endswith("/chat/completions") else cfg["api_url"],
+                headers=headers,
+                json=body,
+                timeout=VLM_QA_TIMEOUT_SECONDS,
+            )
+            if resp.status_code == 200:
+                content = (((resp.json().get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
+                m = re.search(r"\{[\s\S]*\}", content)
+                if m:
+                    verdict = json.loads(m.group(0))
+                    qa_status = "passed" if verdict.get("passed", True) else "failed"
+                    reason = str(verdict.get("reason") or "")[:300]
+                    failed_orders = [int(x) for x in (verdict.get("failed_shot_orders") or []) if str(x).isdigit()]
+    except Exception as exc:
+        log(f"Async VLM QA skipped/timeout for {item_id} (fail-open): {type(exc).__name__}")
+        qa_status = "qa_skipped"
+
+    try:
+        rep = video2_post(
+            "/api/feishu/bridge/qa/report",
+            json_body={
+                "queue_item_id": item_id,
+                "status": qa_status,
+                "reason": reason,
+                "failed_shot_orders": failed_orders,
+            },
+            timeout=15.0,
+            retries=2,
+        )
+        if rep.status_code == 200 and (rep.json().get("isolate_needs_review")) and video_path.is_file():
+            iso_dir = Path(task["archive_root"]) / "_needs_review" / task["product_folder"]
+            iso_dir.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(video_path), str(iso_dir / video_path.name))
+            log(f"Isolated repeatedly failing video to {iso_dir / video_path.name}")
+    except Exception as exc:
+        log(f"Async VLM QA report warning for {item_id}: {exc}")
+
+
+def _start_qa_worker_if_needed() -> None:
+    global _QA_WORKER_STARTED
+    if _QA_WORKER_STARTED:
+        return
+    _QA_WORKER_STARTED = True
+
+    def _loop() -> None:
+        while True:
+            task = _QA_QUEUE.get()
+            try:
+                _run_one_vlm_qa(task)
+            except Exception as exc:
+                log(f"Async VLM QA worker warning: {exc}")
+            finally:
+                _QA_QUEUE.task_done()
+
+    threading.Thread(target=_loop, name="feishu-async-vlm-qa", daemon=True).start()
+
+
+def enqueue_async_vlm_qa(*, queue_item_id: str, video_path: Path, archive_root: Path, product_folder: str) -> None:
+    _start_qa_worker_if_needed()
+    try:
+        _QA_QUEUE.put_nowait({
+            "queue_item_id": queue_item_id,
+            "video_path": str(video_path),
+            "archive_root": str(archive_root),
+            "product_folder": product_folder,
+        })
+    except queue.Full:
+        log(f"Async VLM QA queue full; skipping {queue_item_id} (fail-open)")
 
 
 def send_heartbeat() -> None:
