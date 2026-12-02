@@ -14,6 +14,7 @@ import logging
 import re
 import sys
 import time
+from pathlib import Path
 from PIL import Image
 from sqlalchemy import func, select
 from sqlalchemy.orm.attributes import flag_modified
@@ -1259,9 +1260,48 @@ async def _advance_pipeline(app, settings, session, run):
     _persist(session, run, nodes)
 
 
+def _extract_opportunistic_carryover_frame(session, settings, run, shot) -> str | None:
+    """Non-blocking (0ms wait) Shot-1 frame lookup for cross-shot continuity."""
+    shot_ids = list((run.snapshot_json or {}).get('shot_ids') or [])
+    if len(shot_ids) < 2 or shot.id == shot_ids[0]:
+        return None
+    first_shot_id = shot_ids[0]
+    first_node = next((n for n in (run.nodes_json or []) if n.get('kind') == 'video' and n.get('target_id') == first_shot_id), None)
+    if not first_node or first_node.get('status') != 'succeeded' or not first_node.get('video_id'):
+        return None
+    video = session.get(m.VideoRevision, first_node['video_id'])
+    if not video or not video.relative_path:
+        return None
+    try:
+        src = safe_media_path(settings.media_root, video.relative_path, must_exist=True)
+        out_dir = Path(settings.media_root) / 'tmp' / 'carryover'
+        out_dir.mkdir(parents=True, exist_ok=True)
+        dest = out_dir / f'{run.id}_{first_shot_id}.jpg'
+        if dest.is_file() and dest.stat().st_size > 1024:
+            return str(dest)
+        import subprocess
+        proc = subprocess.run(
+            [settings.ffmpeg_path, '-nostdin', '-y', '-v', 'error', '-sseof', '-0.3', '-i', str(src), '-frames:v', '1', '-q:v', '3', str(dest)],
+            capture_output=True, timeout=3,
+        )
+        if proc.returncode == 0 and dest.is_file() and dest.stat().st_size > 1024:
+            return str(dest)
+    except Exception:
+        return None
+    return None
+
+
 async def studio_worker(app, settings, session_factory):
+    startup_reconciled = False
     while True:
         try:
+            if not startup_reconciled:
+                try:
+                    from app.services.jobs import reconcile_comfy_jobs_on_startup
+                    await reconcile_comfy_jobs_on_startup(settings, session_factory)
+                except Exception:
+                    logging.getLogger(__name__).warning('Startup ComfyUI reconciliation skipped', exc_info=True)
+                startup_reconciled = True
             with session_factory() as session:
                 runs = list(session.scalars(select(StudioRun).where(StudioRun.status.not_in(list(RUN_TERMINAL | {'paused', 'cancelled'}))).order_by(StudioRun.created_at)))
                 for run in runs: await advance_pipeline(app, settings, session, run)
