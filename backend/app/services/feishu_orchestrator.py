@@ -680,6 +680,7 @@ def start_generation_batch(
     width: int = 576,
     height: int = 1024,
     audio_mode: str = "ambient_only",
+    auto_tier_routing: bool = True,
 ) -> dict[str, Any]:
     archive_dir = r"E:\vast视频"
     try:
@@ -743,6 +744,7 @@ def start_generation_batch(
             "width": width,
             "height": height,
             "audio_mode": audio_mode if audio_mode in {"ambient_only", "mute", "auto"} else "ambient_only",
+            "auto_tier_routing": bool(auto_tier_routing),
         },
         download_report_json={},
     )
@@ -967,6 +969,8 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
         width=int(opts.get("width") or 576),
         height=int(opts.get("height") or 1024),
         max_retries=2,
+        auto_tier_routing=bool(opts.get("auto_tier_routing", True)),
+        auto_carryover_frame=bool(opts.get("auto_carryover_frame", True)),
     )
     run = create_pipeline(session, settings, project.id, start_payload)
     item.project_id = project.id
