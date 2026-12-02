@@ -50,7 +50,7 @@ VLM_QA_CONFIG_FILE = SYNC_DIR_DEFAULT / "vlm_qa_config.json"
 WORK_STATE_DIR = SYNC_DIR_DEFAULT / "work"
 MAX_SHOT_SECONDS_HARD = 8.0
 TARGET_SUBSHOT_SECONDS = 5.0
-VLM_QA_TIMEOUT_SECONDS = 15.0
+VLM_QA_TIMEOUT_SECONDS = 45.0
 
 CODEX_CANDIDATES = [
     os.getenv("CODEX_BIN", ""),
@@ -1483,10 +1483,12 @@ _QA_QUEUE: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=200)
 _QA_WORKER_STARTED = False
 
 
-def _load_vlm_qa_config() -> dict[str, str] | None:
+def _load_vlm_qa_config() -> dict[str, Any] | None:
     api_url = os.getenv("VLM_QA_API_URL", "").strip()
     api_key = os.getenv("VLM_QA_API_KEY", "").strip()
     model = os.getenv("VLM_QA_MODEL", "").strip()
+    timeout_seconds = float(os.getenv("VLM_QA_TIMEOUT_SECONDS", str(VLM_QA_TIMEOUT_SECONDS)) or VLM_QA_TIMEOUT_SECONDS)
+    enable_thinking: bool | None = None
     if not api_url and VLM_QA_CONFIG_FILE.is_file():
         try:
             data = json.loads(VLM_QA_CONFIG_FILE.read_text(encoding="utf-8-sig"))
@@ -1494,11 +1496,24 @@ def _load_vlm_qa_config() -> dict[str, str] | None:
                 api_url = str(data.get("api_url") or "").strip()
                 api_key = str(data.get("api_key") or "").strip()
                 model = str(data.get("model") or "").strip()
+                if data.get("timeout_seconds") is not None:
+                    timeout_seconds = float(data["timeout_seconds"])
+                if "enable_thinking" in data and data["enable_thinking"] is not None:
+                    enable_thinking = bool(data["enable_thinking"])
         except Exception:
             return None
     if not api_url or not model:
         return None
-    return {"api_url": api_url.rstrip("/"), "api_key": api_key, "model": model}
+    timeout_seconds = max(5.0, min(120.0, timeout_seconds))
+    if enable_thinking is None and ("dashscope" in api_url.lower() or "qwen" in model.lower()):
+        enable_thinking = False
+    return {
+        "api_url": api_url.rstrip("/"),
+        "api_key": api_key,
+        "model": model,
+        "timeout_seconds": timeout_seconds,
+        "enable_thinking": enable_thinking,
+    }
 
 
 def _extract_qa_contact_sheet(video_path: Path, out_jpg: Path) -> bool:
@@ -1514,7 +1529,7 @@ def _extract_qa_contact_sheet(video_path: Path, out_jpg: Path) -> bool:
             ],
             env=build_tool_env(),
             capture_output=True,
-            timeout=10,
+            timeout=25,
         )
         return proc.returncode == 0 and out_jpg.is_file() and out_jpg.stat().st_size > 1024
     except Exception:
@@ -1531,18 +1546,21 @@ def _run_one_vlm_qa(task: dict[str, Any]) -> None:
     qa_status = "qa_skipped"
     reason = ""
     failed_orders: list[int] = []
+    t_start = time.monotonic()
     try:
         with tempfile.TemporaryDirectory(prefix="vlm_qa_") as td:
             sheet = Path(td) / "sheet.jpg"
             if not _extract_qa_contact_sheet(video_path, sheet):
+                log(f"Async VLM QA skipped for {item_id}: contact sheet extraction failed")
                 return
             img_b64 = base64.b64encode(sheet.read_bytes()).decode("ascii")
             headers = {"Content-Type": "application/json"}
             if cfg["api_key"]:
                 headers["Authorization"] = f"Bearer {cfg['api_key']}"
-            body = {
+            body: dict[str, Any] = {
                 "model": cfg["model"],
                 "temperature": 0.0,
+                "max_tokens": 256,
                 "messages": [
                     {
                         "role": "user",
@@ -1560,13 +1578,31 @@ def _run_one_vlm_qa(task: dict[str, Any]) -> None:
                     }
                 ],
             }
-            resp = httpx.post(
-                f"{cfg['api_url']}/chat/completions" if not cfg["api_url"].endswith("/chat/completions") else cfg["api_url"],
-                headers=headers,
-                json=body,
-                timeout=VLM_QA_TIMEOUT_SECONDS,
-            )
-            if resp.status_code == 200:
+            if cfg.get("enable_thinking") is not None:
+                body["enable_thinking"] = bool(cfg["enable_thinking"])
+            endpoint = f"{cfg['api_url']}/chat/completions" if not cfg["api_url"].endswith("/chat/completions") else cfg["api_url"]
+            req_timeout = httpx.Timeout(connect=10.0, read=float(cfg["timeout_seconds"]), write=20.0, pool=5.0)
+
+            resp: httpx.Response | None = None
+            last_exc: Exception | None = None
+            for attempt in range(2):
+                try:
+                    resp = httpx.post(endpoint, headers=headers, json=body, timeout=req_timeout)
+                    if resp.status_code == 400 and "enable_thinking" in body and "enable_thinking" in resp.text:
+                        body.pop("enable_thinking", None)
+                        resp = httpx.post(endpoint, headers=headers, json=body, timeout=req_timeout)
+                    if resp.status_code in (429, 500, 502, 503, 504) and attempt == 0:
+                        time.sleep(1.5)
+                        continue
+                    break
+                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    last_exc = exc
+                    if attempt == 0:
+                        time.sleep(1.5)
+                        continue
+                    raise
+
+            if resp is not None and resp.status_code == 200:
                 content = (((resp.json().get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
                 m = re.search(r"\{[\s\S]*\}", content)
                 if m:
@@ -1574,8 +1610,15 @@ def _run_one_vlm_qa(task: dict[str, Any]) -> None:
                     qa_status = "passed" if verdict.get("passed", True) else "failed"
                     reason = str(verdict.get("reason") or "")[:300]
                     failed_orders = [int(x) for x in (verdict.get("failed_shot_orders") or []) if str(x).isdigit()]
+                    log(f"Async VLM QA for {item_id} -> {qa_status} in {time.monotonic() - t_start:.2f}s (failed_shots={failed_orders}, reason={reason[:120]})")
+                else:
+                    log(f"Async VLM QA non-JSON response for {item_id} in {time.monotonic() - t_start:.2f}s (fail-open)")
+            elif resp is not None:
+                log(f"Async VLM QA HTTP {resp.status_code} for {item_id} in {time.monotonic() - t_start:.2f}s (fail-open): {resp.text[:160]}")
+            elif last_exc is not None:
+                raise last_exc
     except Exception as exc:
-        log(f"Async VLM QA skipped/timeout for {item_id} (fail-open): {type(exc).__name__}")
+        log(f"Async VLM QA skipped/timeout for {item_id} after {time.monotonic() - t_start:.2f}s (fail-open): {type(exc).__name__}")
         qa_status = "qa_skipped"
 
     try:
