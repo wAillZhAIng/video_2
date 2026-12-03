@@ -188,3 +188,53 @@ def bridge_download_complete(batch_id: str, payload: dict[str, Any], session: Se
 @router.post("/bridge/qa/report")
 def bridge_qa_report(payload: dict[str, Any], session: Session = Depends(get_db)):
     return svc.report_bridge_qa_result(session, payload)
+
+
+@router.get("/bridge/item/{item_id}/product-ref-sheet")
+def bridge_item_product_ref_sheet(item_id: str, request: Request, session: Session = Depends(get_db)):
+    from io import BytesIO
+    from fastapi.responses import Response
+    from PIL import Image
+    from app import models as m
+
+    item = session.get(FeishuGenerationQueueItem, item_id)
+    if not item or not item.sync_record_id:
+        raise AppError(404, "feishu_item_not_found", "找不到对应的飞书任务")
+    rec = session.get(m.FeishuSyncRecord, item.sync_record_id)
+    if not rec:
+        raise AppError(404, "feishu_record_not_found", "找不到对应的飞书同步记录")
+
+    media_root = request.app.state.settings.media_root
+    imgs: list[Image.Image] = []
+    for pid in (rec.product_image_ids_json or [])[:3]:
+        pimg = session.get(m.ProductImage, pid)
+        if not pimg:
+            continue
+        asset = session.get(m.ScreenplayInputAsset, pimg.asset_id) if pimg.asset_id else None
+        rel = (asset.relative_path if asset else None) or pimg.thumbnail_relative_path
+        if not rel:
+            continue
+        fpath = safe_file(media_root, rel)
+        if not fpath.is_file():
+            continue
+        try:
+            im = Image.open(fpath).convert("RGB")
+            im.thumbnail((360, 360))
+            imgs.append(im)
+        except Exception:
+            continue
+    if not imgs:
+        raise AppError(404, "feishu_product_images_missing", "未找到产品参考图")
+
+    pad = 8
+    total_w = sum(im.width for im in imgs) + pad * (len(imgs) + 1)
+    max_h = max(im.height for im in imgs) + pad * 2
+    canvas = Image.new("RGB", (total_w, max_h), (255, 255, 255))
+    x = pad
+    for im in imgs:
+        y = (max_h - im.height) // 2
+        canvas.paste(im, (x, y))
+        x += im.width + pad
+    buf = BytesIO()
+    canvas.save(buf, format="JPEG", quality=85)
+    return Response(content=buf.getvalue(), media_type="image/jpeg")

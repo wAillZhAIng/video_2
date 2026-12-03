@@ -1561,6 +1561,19 @@ def _extract_qa_contact_sheet(video_path: Path, out_jpg: Path) -> bool:
         return False
 
 
+def _fetch_product_ref_sheet_b64(item_id: str) -> str | None:
+    try:
+        resp = httpx.get(
+            f"{VIDEO2_API_URL}/api/feishu/bridge/item/{item_id}/product-ref-sheet",
+            timeout=5.0,
+        )
+        if resp.status_code == 200 and len(resp.content) > 512:
+            return base64.b64encode(resp.content).decode("ascii")
+    except Exception:
+        pass
+    return None
+
+
 def _run_one_vlm_qa(task: dict[str, Any]) -> None:
     cfg = _load_vlm_qa_config()
     item_id = task["queue_item_id"]
@@ -1579,31 +1592,49 @@ def _run_one_vlm_qa(task: dict[str, Any]) -> None:
                 log(f"Async VLM QA skipped for {item_id}: contact sheet extraction failed")
                 return
             img_b64 = base64.b64encode(sheet.read_bytes()).decode("ascii")
+            prod_ref_b64 = _fetch_product_ref_sheet_b64(item_id)
             headers = {"Content-Type": "application/json"}
             if cfg["api_key"]:
                 headers["Authorization"] = f"Bearer {cfg['api_key']}"
+            if prod_ref_b64:
+                user_content = [
+                    {
+                        "type": "text",
+                        "text": (
+                            "Image 1 shows the authentic ground-truth product reference photo(s). "
+                            "Any novelty/unusual product shape, color, or hollow handle in Image 1 is INTENTIONAL design, NOT a defect. "
+                            "Image 2 is a 3x2 chronological video frame grid (covering start through final 2 seconds). "
+                            "Inspect Image 2 against Image 1 for SEVERE AI defects ONLY: "
+                            "1) product_appearance_mismatch (product morphs into a clearly different shape/type than Image 1), "
+                            "2) product_geometry_broken or floating_product_sticker (melted product or oversized photo pasted in mid-air), "
+                            "3) hand_clipping, extra_hands_or_limbs, or human_anatomy_deformity (duplicated hands/arms/fingers on one person). "
+                            "Intentional pure-black fadeout ending frames, or dark liquid filling a transparent hollow straw/cup during sipping, are NORMAL and NOT defects. "
+                            'Reply strict JSON: {"passed": true|false, "reason": "...", "failed_shot_orders": []}'
+                        ),
+                    },
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{prod_ref_b64}"}},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
+                ]
+            else:
+                user_content = [
+                    {
+                        "type": "text",
+                        "text": (
+                            "Inspect this 3x2 chronological video frame grid (covering start through final 2 seconds) "
+                            "for severe AI video defects ONLY: product_geometry_broken, hand_clipping, "
+                            "extra_hands_or_limbs, human_anatomy_deformity, severe_appearance_mismatch. "
+                            "Check carefully for duplicated hands/arms/fingers on one person or floating product stickers. "
+                            "Intentional pure-black fadeout ending frames are NORMAL and NOT defects. "
+                            'Reply strict JSON: {"passed": true|false, "reason": "...", "failed_shot_orders": []}'
+                        ),
+                    },
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
+                ]
             body: dict[str, Any] = {
                 "model": cfg["model"],
                 "temperature": 0.0,
                 "max_tokens": 256,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": (
-                                    "Inspect this 3x2 chronological video frame grid (covering start through final 2 seconds) "
-                                    "for severe AI video defects ONLY: product_geometry_broken, hand_clipping, "
-                                    "extra_hands_or_limbs, human_anatomy_deformity, severe_appearance_mismatch. "
-                                    "Check carefully for duplicated hands/arms/fingers on one person or floating product stickers. "
-                                    'Reply strict JSON: {"passed": true|false, "reason": "...", "failed_shot_orders": []}'
-                                ),
-                            },
-                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
-                        ],
-                    }
-                ],
+                "messages": [{"role": "user", "content": user_content}],
             }
             if cfg.get("enable_thinking") is not None:
                 body["enable_thinking"] = bool(cfg["enable_thinking"])

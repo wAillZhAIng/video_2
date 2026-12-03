@@ -1356,8 +1356,17 @@ def _start_repair_item(session: Session, settings, rep: FeishuRepairItem) -> Non
             )
         ]
 
-    # Strip conflicting reference video on failed shots so H3 relies purely on product <Picture> refs
-    overrides = {sid: [] for sid in shot_ids}
+    # Preserve <Video 1> motion guidance during repair (re-rolling seed via force_shot_ids);
+    # only strip motion ref on explicit blackout / no-product outro shots.
+    from app.services.resilience import is_no_product_or_blackout_shot as _is_no_product_shot
+    proj_shots = list(
+        session.scalars(
+            select(m.StoryboardShot)
+            .where(m.StoryboardShot.project_id == rep.project_id)
+            .order_by(m.StoryboardShot.order.asc())
+        )
+    )
+    overrides = {s.id: [] for s in proj_shots if _is_no_product_shot(s.visual_prompt)}
     start_payload = PipelineStart(
         dialogue_audio_policy="skip" if audio_mode == "mute" else "auto",
         assembly_audio_policy="mute" if audio_mode == "mute" else "preserve",
@@ -1437,7 +1446,7 @@ def report_bridge_qa_result(session: Session, payload: dict[str, Any]) -> dict[s
         queue_item_id=item.id,
         project_id=item.project_id,
         shot_ids_json=target_shot_ids,
-        strategy="strip_ref_video_targeted",
+        strategy="keep_ref_video_new_seed_targeted",
         reason=reason or "VLM 视觉质检发现产品畸变或穿模",
         status="queued",
     )
