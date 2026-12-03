@@ -260,3 +260,52 @@ def test_strip_music_eliminates_electronic_chorus_and_beat_cues():
     for raw, expected in cases:
         out = strip_music_from_audio_direction(raw)
         assert out == expected, f"got {out!r} for {raw!r}"
+def test_parse_bracketed_mmss_inline_and_multiline_subfields() -> None:
+    raw = """脚本一：纽约曼哈顿精英投行分析师的深夜高强度解压实录
+物理与硬性规范
+产品本体必须严格还原参考图中的圣诞主题脆皮捏捏乐三件套规格。
+严禁出现任何可食用吞咽动作或暗示。
+场景设定 纽约曼哈顿中城办公室桌面，深夜11点45分。
+人物设定
+28岁美国白人男性（Marcus），身穿深海军蓝西装。
+技术参数与禁止项
+拍摄参数：iPhone 16 Pro 竖屏（9:16）手持拍摄。
+禁止项：严禁水印、穿模及任何人工背景音乐。
+【00:00-00:03】 – 摄影与构图: 第一人称俯拍极近景特写镜头。 – 视觉与动作: 双手托住姜饼人脆皮捏捏乐并按压裂开。 – 照明与氛围: 冷白台灯主光。 – 音频与文字: 清脆的“咔嚓-噼啪”碎裂声。
+【00:03-00:06】 – 摄影与构图: 俯拍中近景镜头。 – 视觉与动作: 手指轻敲红色展示礼盒。 – 照明与氛围: 自然室内光。 – 音频与文字: 清脆纸盒敲击声。
+【00:06-00:10】
+– 摄影与构图: 微距特写镜头。
+– 视觉与动作: 双手拇指按压雪花脆皮外壳。
+– 照明与氛围: 柔和侧光。
+– 音频与文字: 密集高频脆壳碎裂声。
+[00:10-00:13] - 摄影与构图: 掌心特写。 - 视觉与动作: 单手握拳碾碎残余脆壳。 - 照明与氛围: 暖光轮廓。 - 音频与文字: 厚实揉泥声。
+(00:13-00:15) 结尾展示
+– 视觉与动作: 镜头横移扫过桌面展示盒。
+"""
+    parsed = DeterministicScriptParser().parse(raw, max_shot_seconds=8.0, target_subshot_seconds=5.0)
+    assert parsed["warnings"] == []
+    assert parsed["title"] == "纽约曼哈顿精英投行分析师的深夜高强度解压实录"
+    assert len(parsed["shots"]) == 5
+    assert [s["duration_seconds"] for s in parsed["shots"]] == [3.0, 3.0, 4.0, 3.0, 2.0]
+    assert parsed["shot_time_ranges"] == [
+        [0.0, 3.0],
+        [3.0, 6.0],
+        [6.0, 10.0],
+        [10.0, 13.0],
+        [13.0, 15.0],
+    ]
+    shot1 = parsed["shots"][0]
+    assert shot1["aspect_ratio"] == "9:16"
+    assert "第一人称俯拍极近景特写镜头" in shot1["camera_move"]
+    assert "冷白台灯主光" in shot1["lighting"]
+    assert "咔嚓-噼啪" in shot1["audio_direction"]
+    assert "咔嚓-噼啪" not in shot1["visual_prompt"]
+    assert "全局一致设定：" in shot1["visual_prompt"]
+    assert "纽约曼哈顿中城办公室桌面" in shot1["visual_prompt"]
+    assert "Marcus" in shot1["visual_prompt"]
+    assert "可食用吞咽" in shot1["negative_prompt"]
+    assert "水印" in shot1["negative_prompt"]
+    shot3 = parsed["shots"][2]
+    assert "微距特写镜头" in shot3["camera_move"]
+    assert "密集高频脆壳碎裂声" in shot3["audio_direction"]
+    assert parsed["shots"][4]["scene_title"] == "结尾展示"
