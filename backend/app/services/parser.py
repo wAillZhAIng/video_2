@@ -6,9 +6,6 @@ from dataclasses import asdict, dataclass
 from app.services.resilience import filter_global_context_for_shot, strip_global_schedule_noise
 
 
-SHOT_HEADER = re.compile(
-    r"^\s*(?:分镜|镜头)\s*(\d+)\s*[：:]\s*(.*?)(?:[（(]\s*(\d+(?:\.\d+)?)\s*秒\s*[)）])?\s*$"
-)
 FIELD_LINE = re.compile(r"^\s*([^：:]{1,20})[：:]\s*(.*)$")
 
 _TIME_TOKEN = r"(?:\d{1,2}:\d{2}(?:\.\d+)?|\d+(?:\.\d+)?)"

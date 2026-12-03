@@ -653,6 +653,8 @@ def preview_generation_candidates(session: Session, *, refresh_from_feishu: bool
             s_idx = int(script_entry.get("index") or 1)
             s_col = str(script_entry.get("column") or f"脚本{s_idx}")
             existing_pid = done_pairs.get((rec.id, s_idx))
+            from app.services.script_normalizer import inspect_script_preview
+            parse_info = inspect_script_preview(session, text)
             candidates.append({
                 "sync_record_id": rec.id,
                 "feishu_record_id": rec.feishu_record_id,
@@ -666,6 +668,7 @@ def preview_generation_candidates(session: Session, *, refresh_from_feishu: bool
                 "reference_image_count": len(rec.product_image_ids_json or []),
                 "already_generated": bool(existing_pid),
                 "existing_project_id": existing_pid,
+                **parse_info,
             })
     return candidates
 
@@ -821,7 +824,11 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
     from app.schemas_cinematic import MotionReferenceInput
     from app.schemas_product_library import ExistingProjectProductBind, ExistingProjectShotProduct
     from app.schemas_studio import PipelineStart, ProjectReferenceVideoConfig
-    from app.services.parser import DeterministicScriptParser, strip_music_from_audio_direction
+    from app.services.script_normalizer import (
+        ScriptParseGuardError,
+        apply_effective_render_rules,
+        resolve_script_parse,
+    )
     from app.services.resilience import is_no_product_or_blackout_shot as _is_no_product_shot
     from app.services import product_library as pl_service
     from app.services import project_reference_videos as prv_service
@@ -830,6 +837,35 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
     rec = session.get(FeishuSyncRecord, item.sync_record_id)
     if not rec:
         raise AppError(404, "feishu_record_missing", "对应的飞书同步记录不存在")
+
+    opts = dict(batch.options_json or {})
+    audio_mode = str(opts.get("audio_mode") or "ambient_only")
+    if audio_mode not in {"ambient_only", "mute", "auto"}:
+        audio_mode = "ambient_only"
+
+    # Offline parse resolution: deterministic fast-path or persisted verified cache (never calls cloud API in GPU loop)
+    try:
+        normalized = resolve_script_parse(
+            session,
+            item.script_text,
+            max_shot_seconds=8.0,
+            target_subshot_seconds=5.0,
+            allow_llm_fallback=False,
+            strict_multishot_guard=True,
+        )
+    except ScriptParseGuardError as exc:
+        raise AppError(422, exc.code, f"{item.script_column}: {exc.message}", exc.details) from exc
+    if not normalized.get("shots"):
+        raise AppError(422, "feishu_script_no_shots", f"{item.script_column} 无法解析出分镜，请检查脚本格式")
+
+    parsed, cleaning_audit = apply_effective_render_rules(normalized, audio_mode=audio_mode)
+    parsed["normalized_snapshot"] = {
+        "parse_mode": normalized.get("parse_mode"),
+        "cache_key": normalized.get("cache_key"),
+        "raw_script_sha256": normalized.get("raw_script_sha256"),
+        "shot_count": len(normalized.get("shots") or []),
+        "warnings": list(normalized.get("warnings") or []),
+    }
 
     base_label = item.task_name or item.product_name or item.feishu_record_id
     project_name = f"{item.product_name}_{base_label}_{item.script_column}" if item.product_name and item.product_name not in base_label else f"{base_label}_{item.script_column}"
@@ -841,31 +877,22 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
     )
     session.add(project)
     session.flush()
-
-    opts = dict(batch.options_json or {})
-    audio_mode = str(opts.get("audio_mode") or "ambient_only")
-    if audio_mode not in {"ambient_only", "mute", "auto"}:
-        audio_mode = "ambient_only"
-
-    parsed = DeterministicScriptParser().parse(item.script_text, max_shot_seconds=8.0, target_subshot_seconds=5.0)
-    if not parsed.get("shots"):
-        raise AppError(422, "feishu_script_no_shots", f"{item.script_column} 无法解析出分镜，请检查脚本格式")
-
-    if audio_mode in {"ambient_only", "mute"}:
-        music_guard = (
-            "严禁生成任何背景音乐、配乐、人声或声音；画面保持安静"
-            if audio_mode == "mute"
-            else "严禁生成任何背景音乐、配乐、哼唱或人声歌唱；仅保留真实物理环境音与动作音效"
+    session.add(
+        m.AuditEvent(
+            object_type="feishu_queue_item",
+            object_id=item.id,
+            action="script_normalized",
+            details_json={
+                "project_id": project.id,
+                "parse_mode": normalized.get("parse_mode"),
+                "cache_key": normalized.get("cache_key"),
+                "raw_script_sha256": normalized.get("raw_script_sha256"),
+                "shot_count": len(parsed.get("shots") or []),
+                "audio_mode": audio_mode,
+                "cleaning_audit_count": len(cleaning_audit),
+            },
         )
-        for s_item in parsed["shots"]:
-            if audio_mode == "mute":
-                s_item["audio_direction"] = ""
-                s_item["dialogue"] = ""
-            else:
-                s_item["audio_direction"] = strip_music_from_audio_direction(s_item.get("audio_direction") or "")
-            existing_neg = str(s_item.get("negative_prompt") or "").strip()
-            if music_guard not in existing_neg:
-                s_item["negative_prompt"] = f"{existing_neg}；{music_guard}".strip("；")
+    )
 
     script = m.ScriptRevision(
         project_id=project.id,

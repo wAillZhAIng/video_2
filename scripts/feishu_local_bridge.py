@@ -1119,6 +1119,7 @@ def process_sync_job(claimed: dict[str, Any]) -> None:
             update_fields = {s["column"]: s["text"] for s in scripts}
             feishu_update_record(api_base, token, app_token, table_id, rid_w, update_fields)
             checkpoint.mark_stage(rid_w, "feishu_written")
+            _normalize_scripts_into_remote_cache(scripts, job_id=job_id)
             video2_post(
                 f"/api/feishu/bridge/sync/{job_id}/record-complete",
                 json_body={
@@ -1208,6 +1209,7 @@ def process_sync_job(claimed: dict[str, Any]) -> None:
                     existing_scripts.append({"index": idx, "column": col, "text": txt})
 
             if len(existing_scripts) >= script_count and not force_rerun:
+                _normalize_scripts_into_remote_cache(existing_scripts, job_id=job_id)
                 video2_post(
                     f"/api/feishu/bridge/sync/{job_id}/record-complete",
                     json_body={
@@ -1481,6 +1483,157 @@ def process_download_batch(manifest: dict[str, Any]) -> None:
 
 _QA_QUEUE: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=200)
 _QA_WORKER_STARTED = False
+
+
+class _SyncNormalizerCircuitBreaker:
+    """3-failure, 60s cooldown circuit breaker with half-open probe for sync-time LLM script normalization."""
+
+    def __init__(self, failure_threshold: int = 3, open_seconds: float = 60.0) -> None:
+        self.failure_threshold = failure_threshold
+        self.open_seconds = open_seconds
+        self._failures = 0
+        self._opened_until = 0.0
+
+    def allow(self) -> bool:
+        return time.monotonic() >= self._opened_until
+
+    def record_success(self) -> None:
+        self._failures = 0
+        self._opened_until = 0.0
+
+    def record_failure(self) -> None:
+        self._failures += 1
+        if self._failures >= self.failure_threshold:
+            self._opened_until = time.monotonic() + self.open_seconds
+            self._failures = 0
+
+
+_NORM_BREAKER = _SyncNormalizerCircuitBreaker(failure_threshold=3, open_seconds=60.0)
+
+
+def _extract_json_obj_safe(raw_content: str) -> dict[str, Any] | None:
+    txt = (raw_content or "").strip()
+    if txt.startswith("```"):
+        txt = re.sub(r"^```(?:json)?\s*", "", txt)
+        txt = re.sub(r"\s*```$", "", txt).strip()
+    try:
+        obj = json.loads(txt)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+    m = re.search(r"\{[\s\S]*\}", txt)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    return None
+
+
+def _normalize_scripts_into_remote_cache(scripts: list[dict[str, Any]], *, job_id: str | None = None) -> None:
+    """Pre-normalize unknown-format scripts via Windows DashScope and persist verified snapshots to Vast SQLite.
+
+    - Standard/cached scripts skip LLM in ~1ms (needs_llm=False).
+    - Bounded per-script budget: connect=5s, read=25s, max_attempts=2, 3-failure 60s circuit breaker.
+    - Single-script failures are logged and isolated; never blocks syncing remaining scripts.
+    """
+    if not scripts:
+        return
+    cfg = _load_vlm_qa_config()
+    norm_model = os.getenv("SCRIPT_NORMALIZER_MODEL", "").strip()
+    if not norm_model and cfg:
+        norm_model = "qwen-plus" if "dashscope" in cfg["api_url"].lower() else cfg["model"]
+
+    for item in scripts:
+        raw_text = str(item.get("text") or "").strip()
+        col_label = str(item.get("column") or f"脚本{item.get('index', '?')}")
+        if not raw_text:
+            continue
+        try:
+            prep_resp = video2_post(
+                "/api/feishu/bridge/script-parse-prepare",
+                json_body={"raw_text": raw_text},
+                timeout=15.0,
+                retries=2,
+            )
+            if prep_resp.status_code != 200:
+                continue
+            prep = prep_resp.json()
+            if not prep.get("needs_llm"):
+                continue
+
+            if not cfg or not cfg.get("api_key"):
+                log(f"[script-norm] {col_label} needs LLM normalization but DashScope config missing; leaving for preflight guard")
+                continue
+            if not _NORM_BREAKER.allow():
+                log(f"[script-norm] Circuit breaker open; skipping LLM normalization for {col_label}")
+                continue
+
+            messages = prep.get("messages") or []
+            if not messages:
+                continue
+
+            endpoint = cfg["api_url"]
+            if not endpoint.endswith("/chat/completions"):
+                endpoint = f"{endpoint}/chat/completions"
+            headers = {"Content-Type": "application/json", "Authorization": f"Bearer {cfg['api_key']}"}
+            body: dict[str, Any] = {
+                "model": norm_model,
+                "messages": messages,
+                "temperature": 0.0,
+                "max_tokens": 1200,
+                "enable_thinking": False,
+                "response_format": {"type": "json_object"},
+            }
+            timeout = httpx.Timeout(connect=5.0, read=25.0, write=10.0, pool=5.0)
+
+            plan: dict[str, Any] | None = None
+            last_err: Exception | None = None
+            for attempt in range(1, 3):
+                try:
+                    with httpx.Client(timeout=timeout) as client:
+                        resp = client.post(endpoint, json=body, headers=headers)
+                    if resp.status_code >= 400:
+                        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+                    content = str(resp.json()["choices"][0]["message"]["content"] or "")
+                    plan = _extract_json_obj_safe(content)
+                    if not isinstance(plan, dict):
+                        raise RuntimeError("LLM returned non-JSON plan")
+                    _NORM_BREAKER.record_success()
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    log(f"[script-norm] {col_label} attempt {attempt}/2 failed: {exc}")
+                    if attempt >= 2:
+                        _NORM_BREAKER.record_failure()
+
+            if not plan:
+                if job_id:
+                    post_progress(job_id, log=f"⚠ {col_label} AI结构归一化失败（已隔离不影响其余脚本）：{last_err}")
+                continue
+
+            save_resp = video2_post(
+                "/api/feishu/bridge/script-parse-cache",
+                json_body={"raw_text": raw_text, "plan": plan, "model_id": norm_model},
+                timeout=20.0,
+                retries=2,
+            )
+            if save_resp.status_code == 200:
+                saved = save_resp.json()
+                msg = f"{col_label} 已通过 AI 原子块归一化校验并持久化缓存（{saved.get('shot_count')} 镜 / {saved.get('total_duration_seconds')}s）"
+                log(f"[script-norm] {msg}")
+                if job_id:
+                    post_progress(job_id, log=msg)
+            else:
+                log(f"[script-norm] {col_label} server validation rejected plan: HTTP {save_resp.status_code} {save_resp.text[:220]}")
+                if job_id:
+                    post_progress(job_id, log=f"⚠ {col_label} 归一化校验未通过（已隔离）：{save_resp.text[:140]}")
+        except Exception as exc:
+            log(f"[script-norm] {col_label} unexpected error (isolated): {exc}")
+
 
 
 def _load_vlm_qa_config() -> dict[str, Any] | None:

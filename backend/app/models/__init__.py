@@ -30,6 +30,7 @@ from .product_library import Product,ProductImage,ProjectProductBinding,ShotProd
 from .voice_library import VoiceLibraryAsset
 from .reference_video import ReferenceVideo,ProjectReferenceVideo,VideoAnalysis,StyleProfile
 from .feishu import FeishuBridgeHeartbeat, FeishuSyncJob, FeishuSyncRecord, FeishuGenerationBatch, FeishuGenerationQueueItem, FeishuRepairItem
+from .script_cache import ScriptParseCache
 
 __all__ = [
     "Approval",

@@ -238,3 +238,135 @@ def bridge_item_product_ref_sheet(item_id: str, request: Request, session: Sessi
     buf = BytesIO()
     canvas.save(buf, format="JPEG", quality=85)
     return Response(content=buf.getvalue(), media_type="image/jpeg")
+@router.post("/bridge/script-parse-prepare")
+def bridge_script_parse_prepare(payload: dict[str, Any], session: Session = Depends(get_db)):
+    from dataclasses import asdict
+    from app.services.script_normalizer import (
+        build_atomic_classification_messages,
+        compute_raw_script_sha256,
+        detect_unparsed_multishot_risk,
+        get_cached_parse,
+        inspect_script_preview,
+        normalize_raw_text,
+        segment_script_atoms,
+    )
+    from app.services.parser import DeterministicScriptParser
+
+    raw_text = normalize_raw_text(str(payload.get("raw_text") or ""))
+    if not raw_text:
+        return {"needs_llm": False, "cached": False, "preview": {"parse_status": "empty", "parsed_shot_count": 0}}
+
+    raw_hash = compute_raw_script_sha256(raw_text)
+    det = DeterministicScriptParser().parse(raw_text, max_shot_seconds=8.0, target_subshot_seconds=5.0)
+    is_risky, reasons = detect_unparsed_multishot_risk(raw_text, det)
+    if not is_risky:
+        return {
+            "needs_llm": False,
+            "cached": False,
+            "raw_script_sha256": raw_hash,
+            "preview": inspect_script_preview(session, raw_text),
+        }
+
+    cached = get_cached_parse(session, raw_text)
+    if cached:
+        return {
+            "needs_llm": False,
+            "cached": True,
+            "cache_key": cached.cache_key,
+            "raw_script_sha256": raw_hash,
+            "preview": inspect_script_preview(session, raw_text),
+        }
+
+    segments = segment_script_atoms(raw_text)
+    messages = build_atomic_classification_messages(segments)
+    return {
+        "needs_llm": True,
+        "cached": False,
+        "raw_script_sha256": raw_hash,
+        "reasons": reasons,
+        "segment_count": len(segments),
+        "segments": [asdict(s) for s in segments],
+        "messages": messages,
+    }
+
+
+@router.get("/bridge/script-parse-cache/{raw_sha256}")
+def bridge_get_script_parse_cache(raw_sha256: str, session: Session = Depends(get_db)):
+    from sqlalchemy import select
+    from app.models.script_cache import ScriptParseCache
+    from app.services.script_normalizer import SCHEMA_VERSION, SEGMENTER_VERSION
+
+    row = session.scalar(
+        select(ScriptParseCache)
+        .where(
+            ScriptParseCache.raw_script_sha256 == raw_sha256,
+            ScriptParseCache.status == "ready",
+            ScriptParseCache.segmenter_version == SEGMENTER_VERSION,
+            ScriptParseCache.schema_version == SCHEMA_VERSION,
+        )
+        .order_by(ScriptParseCache.updated_at.desc())
+        .limit(1)
+    )
+    if not row:
+        return {"found": False}
+    return {
+        "found": True,
+        "cache_key": row.cache_key,
+        "parse_mode": row.parse_mode,
+        "shot_count": row.shot_count,
+        "total_duration_seconds": row.total_duration_seconds,
+        "warnings": list(row.warnings_json or []),
+    }
+
+
+@router.post("/bridge/script-parse-cache")
+def bridge_upsert_script_parse_cache(payload: dict[str, Any], session: Session = Depends(get_db)):
+    from app.services.script_normalizer import (
+        ScriptParseGuardError,
+        compute_parse_cache_key,
+        normalize_raw_text,
+        segment_script_atoms,
+        upsert_cached_parse,
+        validate_and_reconstruct_from_plan,
+    )
+
+    raw_text = normalize_raw_text(str(payload.get("raw_text") or ""))
+    if not raw_text:
+        raise AppError(422, "empty_script", "脚本文本为空")
+    model_id = str(payload.get("model_id") or "qwen-plus").strip()
+    plan = payload.get("plan")
+    if not isinstance(plan, dict):
+        raise AppError(422, "invalid_plan", "缺少合法的原子块分类 plan JSON")
+
+    segments = segment_script_atoms(raw_text)
+    try:
+        reconstructed = validate_and_reconstruct_from_plan(
+            raw_text,
+            segments,
+            plan,
+            max_shot_seconds=8.0,
+            target_subshot_seconds=5.0,
+            model_id=model_id,
+        )
+    except ScriptParseGuardError as exc:
+        raise AppError(422, exc.code, exc.message, exc.details) from exc
+
+    ck = compute_parse_cache_key(raw_text, model_id=model_id)
+    row = upsert_cached_parse(
+        session,
+        raw_text=raw_text,
+        normalized_parsed=reconstructed,
+        model_id=model_id,
+        parse_mode="llm_atomic",
+        status="ready",
+        cache_key=ck,
+    )
+    session.commit()
+    return {
+        "ok": True,
+        "cache_key": row.cache_key,
+        "raw_script_sha256": row.raw_script_sha256,
+        "shot_count": row.shot_count,
+        "total_duration_seconds": row.total_duration_seconds,
+        "warnings": list(row.warnings_json or []),
+    }
