@@ -1516,15 +1516,40 @@ def _load_vlm_qa_config() -> dict[str, Any] | None:
     }
 
 
+def _probe_video_duration_seconds(video_path: Path) -> float:
+    ffprobe_bin = shutil.which("ffprobe", path=build_tool_env().get("PATH"))
+    if not ffprobe_bin or not video_path.is_file():
+        return 0.0
+    try:
+        proc = subprocess.run(
+            [ffprobe_bin, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(video_path)],
+            env=build_tool_env(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return max(0.0, float(proc.stdout.strip()))
+    except Exception:
+        pass
+    return 0.0
+
+
 def _extract_qa_contact_sheet(video_path: Path, out_jpg: Path) -> bool:
     ffmpeg_bin = shutil.which("ffmpeg", path=build_tool_env().get("PATH"))
     if not ffmpeg_bin or not video_path.is_file():
         return False
+    duration = _probe_video_duration_seconds(video_path)
+    # Sample 6 evenly distributed frames across the FULL video duration (including the final 2 seconds)
+    if duration > 1.5:
+        fps_expr = f"fps={6.0 / max(duration - 0.6, 1.0):.5f}"
+    else:
+        fps_expr = "fps=1/3"
     try:
         proc = subprocess.run(
             [
                 ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-i", str(video_path),
-                "-vf", "fps=1/3,scale=360:-1,tile=3x2",
+                "-vf", f"{fps_expr},scale=360:-1,tile=3x2",
                 "-frames:v", "1", "-q:v", "4", str(out_jpg),
             ],
             env=build_tool_env(),
@@ -1568,8 +1593,10 @@ def _run_one_vlm_qa(task: dict[str, Any]) -> None:
                             {
                                 "type": "text",
                                 "text": (
-                                    "Inspect this 3x2 video frame grid for severe AI video defects ONLY: "
-                                    "product_geometry_broken, hand_clipping, severe_appearance_mismatch. "
+                                    "Inspect this 3x2 chronological video frame grid (covering start through final 2 seconds) "
+                                    "for severe AI video defects ONLY: product_geometry_broken, hand_clipping, "
+                                    "extra_hands_or_limbs, human_anatomy_deformity, severe_appearance_mismatch. "
+                                    "Check carefully for duplicated hands/arms/fingers on one person or floating product stickers. "
                                     'Reply strict JSON: {"passed": true|false, "reason": "...", "failed_shot_orders": []}'
                                 ),
                             },

@@ -822,6 +822,7 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
     from app.schemas_product_library import ExistingProjectProductBind, ExistingProjectShotProduct
     from app.schemas_studio import PipelineStart, ProjectReferenceVideoConfig
     from app.services.parser import DeterministicScriptParser, strip_music_from_audio_direction
+    from app.services.resilience import is_no_product_or_blackout_shot as _is_no_product_shot
     from app.services import product_library as pl_service
     from app.services import project_reference_videos as prv_service
     from app.services.studio_pipeline import create_pipeline
@@ -940,7 +941,11 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
             ExistingProjectProductBind(
                 product_id=rec.product_id,
                 image_ids=img_ids[:9],
-                shots=[ExistingProjectShotProduct(shot_id=s.id, image_ids=img_ids[:4]) for s in shots],
+                shots=[
+                    ExistingProjectShotProduct(shot_id=s.id, image_ids=img_ids[:4])
+                    for s in shots
+                    if not _is_no_product_shot(s.visual_prompt)
+                ],
             ),
         )
 
@@ -969,6 +974,7 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
         width=int(opts.get("width") or 576),
         height=int(opts.get("height") or 1024),
         max_retries=2,
+        shot_reference_video_overrides={s.id: [] for s in shots if _is_no_product_shot(s.visual_prompt)},
         auto_tier_routing=bool(opts.get("auto_tier_routing", True)),
         auto_carryover_frame=bool(opts.get("auto_carryover_frame", True)),
     )
@@ -1365,6 +1371,8 @@ def _start_repair_item(session: Session, settings, rep: FeishuRepairItem) -> Non
         max_retries=2,
         force_shot_ids=shot_ids,
         shot_reference_video_overrides=overrides,
+        auto_tier_routing=bool(opts.get("auto_tier_routing", True)),
+        auto_carryover_frame=bool(opts.get("auto_carryover_frame", True)),
     )
     run = create_pipeline(session, settings, rep.project_id, start_payload)
     rep.studio_run_id = run.id
