@@ -526,7 +526,7 @@ def test_none_mode_binds_no_reference_video(client):
 
 
 def test_generate_api_rejects_removed_modes(client):
-    for legacy in ("combined", "action"):
+    for legacy in ("action",):
         r = client.post("/api/feishu/generate", json={"refresh_from_feishu": False, "reference_video_mode": legacy})
         assert r.status_code == 422, (legacy, r.text)
 
@@ -539,8 +539,7 @@ def test_bridge_prompts_are_product_image_only_with_action_tags(tmp_path: Path):
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    assert not hasattr(mod, "run_rea_video_decompose")
-    assert not hasattr(mod, "find_rea_video_exe")
+    assert hasattr(mod, "run_rea_video_decompose")  # replicate mode keeps rea-video
 
     img1 = tmp_path / "ref_img_01.png"
     img1.write_bytes(b"png1")
@@ -577,3 +576,40 @@ def test_parser_extracts_action_reference_flags():
     parsed = DeterministicScriptParser().parse(_ACTION_SHOT_SCRIPT_TAGGED)
     assert parsed["shot_action_reference_flags"] == [False, False, True]
     assert all("动作参考" not in s["visual_prompt"] for s in parsed["shots"])
+
+
+def test_combined_mode_binds_full_reference_video_as_project_default(client):
+    from app.services.motion_references import resolve_motion_references  # noqa: F401
+
+    rec_id, rv_id = _make_action_record(client, "combined", _ACTION_SHOT_SCRIPT_TAGGED)
+    pid = _run_action_batch(client, rec_id, "combined")
+    cfg, shots = _shot_overrides(client, pid)
+    defaults = cfg.get("reference_video_defaults") or []
+    assert len(defaults) == 1
+    assert defaults[0]["video_id"] == rv_id and defaults[0]["reference_role"] == "combined"
+    assert not any(cfg["shot_reference_video_overrides"].get(s.id) for s in shots)
+
+
+def test_sync_job_script_source_selects_matching_prompt(client, monkeypatch):
+    monkeypatch.setattr(svc, "reveal", lambda value: "secret")
+    with client.app.state.session_factory() as s:
+        svc_row = m.AIService(
+            module="feishu_sync", provider="feishu_bitable", name="t", base_url="https://open.feishu.cn",
+            enabled=True, is_default=True,
+            settings_json={
+                "app_id": "cli_x", "bitable_url": DEFAULT_FEISHU_BITABLE_URL, "analysis_engine": "codex",
+                "analysis_prompt": "DESIGN_PROMPT", "replicate_prompt": "REPLICATE_PROMPT", "script_count": 2,
+            },
+        )
+        svc_row.encrypted_secret = b"x"
+        s.add(svc_row)
+        s.commit()
+    r1 = client.post("/api/feishu/sync", json={"script_source": "reference_video"})
+    assert r1.status_code == 201, r1.text
+    cfg1 = r1.json()["config"]
+    assert cfg1["script_source"] == "reference_video" and cfg1["analysis_prompt"] == "REPLICATE_PROMPT"
+    client.post(f"/api/feishu/sync/{r1.json()['id']}/cancel")
+    r2 = client.post("/api/feishu/sync", json={})
+    assert r2.status_code == 201, r2.text
+    cfg2 = r2.json()["config"]
+    assert cfg2["script_source"] == "product_images" and cfg2["analysis_prompt"] == "DESIGN_PROMPT"

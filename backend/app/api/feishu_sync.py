@@ -22,6 +22,7 @@ router = APIRouter(prefix="/api/feishu", tags=["feishu-sync"])
 class SyncTriggerRequest(BaseModel):
     force_rerun: bool = False
     engine: str | None = Field(default=None, max_length=32)
+    script_source: Literal["product_images", "reference_video"] = "product_images"
 
 
 class GeneratePreviewRequest(BaseModel):
@@ -41,7 +42,7 @@ class GenerateBatchRequest(BaseModel):
     width: int = Field(default=576, ge=256, le=3840)
     height: int = Field(default=1024, ge=256, le=3840)
     audio_mode: Literal["ambient_only", "mute", "auto"] = "ambient_only"
-    reference_video_mode: Literal["action_shot", "none"] = "action_shot"
+    reference_video_mode: Literal["action_shot", "none", "combined"] = "action_shot"
     auto_tier_routing: bool = True
 
 
@@ -52,7 +53,12 @@ def feishu_status(session: Session = Depends(get_db)):
 
 @router.post("/sync", status_code=201)
 def trigger_sync(payload: SyncTriggerRequest, session: Session = Depends(get_db)):
-    return svc.create_sync_job(session, force_rerun=payload.force_rerun, engine_override=payload.engine)
+    return svc.create_sync_job(
+        session,
+        force_rerun=payload.force_rerun,
+        engine_override=payload.engine,
+        script_source=payload.script_source,
+    )
 
 
 @router.post("/sync/{job_id}/cancel")

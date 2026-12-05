@@ -18,6 +18,7 @@ export type FeishuStatusPayload = {
     analysis_engine?: 'antigravity' | 'codex';
     script_count?: number;
     analysis_prompt?: string;
+    replicate_prompt?: string;
     local_sync_dir?: string;
     local_archive_dir?: string;
     columns?: Record<string, string>;
@@ -50,6 +51,7 @@ const syncStatusLabels: Record<string, string> = {
 const refVideoModeLabels: Record<string, string> = {
   action_shot: '单动作镜精准参考',
   none: '纯产品图生成（不传参考视频）',
+  combined: '完整复刻参考视频（combined）',
 };
 
 const batchStatusLabels: Record<string, string> = {
@@ -79,6 +81,7 @@ export function FeishuWorkbenchPanel({
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [forceRerun, setForceRerun] = useState(false);
+  const [scriptSource, setScriptSource] = useState<'product_images' | 'reference_video'>('product_images');
   const [engineChoice, setEngineChoice] = useState<'antigravity' | 'codex'>('codex');
   const [engineTouched, setEngineTouched] = useState(false);
   const [previewItems, setPreviewItems] = useState<Row[]>([]);
@@ -87,7 +90,7 @@ export function FeishuWorkbenchPanel({
   const [aspectRatio, setAspectRatio] = useState<'9:16' | '16:9'>('9:16');
   const [resolution, setResolution] = useState<'4k' | '1080p' | '720p'>('4k');
   const [audioMode, setAudioMode] = useState<'ambient_only' | 'mute' | 'auto'>('ambient_only');
-  const [referenceVideoMode, setReferenceVideoMode] = useState<'action_shot' | 'none'>('action_shot');
+  const [referenceVideoMode, setReferenceVideoMode] = useState<'action_shot' | 'none' | 'combined'>('action_shot');
 
   const keyOf = (item: Row) => `${item.sync_record_id}::${item.script_index}`;
 
@@ -149,7 +152,7 @@ export function FeishuWorkbenchPanel({
     try {
       const job = await request<Row>('/api/feishu/sync', {
         method: 'POST',
-        body: JSON.stringify({ force_rerun: forceRerun, engine: engineChoice }),
+        body: JSON.stringify({ force_rerun: forceRerun, engine: engineChoice, script_source: scriptSource }),
       });
       setNotice(`已发起飞书同步任务 ${job.id}（引擎：${engineChoice === 'antigravity' ? 'Antigravity' : 'Codex'}）`);
       await loadStatus();
@@ -245,7 +248,7 @@ export function FeishuWorkbenchPanel({
       <div className="section-heading compact">
         <div>
           <p className="eyebrow">飞书多维表格自动化 · {mode === 'sync' ? '同步与脚本拆解' : '批量入队生成与自动归档'}</p>
-          <h2>{mode === 'sync' ? '一键同步飞书（仅按产品图 AI 自主设计分镜脚本）' : '一键生成视频（自动入队 & 按产品归档至 E:\\vast视频）'}</h2>
+          <h2>{mode === 'sync' ? '一键同步飞书（产品图自主设计 / 参考视频复刻 二选一）' : '一键生成视频（自动入队 & 按产品归档至 E:\\vast视频）'}</h2>
         </div>
         <div className="toolbar">
           <div className="segmented">
@@ -268,14 +271,14 @@ export function FeishuWorkbenchPanel({
         <div className="inline-notice warning" role="alert">
           <AlertTriangle size={16} />
           <p>
-            未检测到本机 Windows 桥接守护程序心跳。请在本地电脑运行 <code>E:\feishu_sync\启动飞书同步桥接.bat</code>，用于拉取附件到 <code>E:\feishu_sync</code>、调用本机 Antigravity / Codex 按产品图设计分镜脚本，以及在成片完成后自动下载归档到 <code>E:\vast视频</code>。
+            未检测到本机 Windows 桥接守护程序心跳。请在本地电脑运行 <code>E:\feishu_sync\启动飞书同步桥接.bat</code>，用于拉取附件到 <code>E:\feishu_sync</code>、调用本机 Antigravity / Codex（参考视频复刻时运行 <code>rea-video</code>）生成分镜脚本，以及在成片完成后自动下载归档到 <code>E:\vast视频</code>。
           </p>
         </div>
       ) : (
         <p className="form-hint">
           本机同步目录：<code>{bridge.sync_dir}</code> · 归档目录：<code>{bridge.archive_dir}</code> ·
           可用引擎：{bridge.available_engines.join(' / ') || '未上报'} ·
-          模式：产品图自主分镜 + 单动作参考入库
+          rea-video：{bridge.rea_video_ready ? '已就绪' : '待安装'}
         </p>
       )}
 
@@ -302,9 +305,16 @@ export function FeishuWorkbenchPanel({
                   setEngineTouched(true);
                 }}
               >
-                <option value="antigravity">Antigravity（仅按产品图自主设计分镜）</option>
-                <option value="codex">Codex（仅按产品图自主设计分镜）</option>
+                <option value="antigravity">Antigravity</option>
+                <option value="codex">Codex</option>
               </select>
+            </FormField>
+            <FormField label="脚本来源">
+              <select value={scriptSource} disabled={busy || syncActive} onChange={(e) => setScriptSource(e.target.value as 'product_images' | 'reference_video')}>
+                <option value="product_images">产品图自主设计分镜（不分析参考视频，推荐）</option>
+                <option value="reference_video">参考视频复刻（rea-video 拆解原片，按原片分镜写脚本）</option>
+              </select>
+              <p className="form-hint">选择「参考视频复刻」时，没有参考视频的行会自动退回产品图自主设计；已有完整脚本的行需勾选下方「强制重新分析」才会重写。</p>
             </FormField>
             <FormField label="目标飞书表格与脚本数量">
               <p className="form-hint">
@@ -312,10 +322,10 @@ export function FeishuWorkbenchPanel({
               </p>
             </FormField>
           </div>
-          {svcCfg.analysis_prompt ? (
+          {(scriptSource === 'reference_video' ? svcCfg.replicate_prompt : svcCfg.analysis_prompt) ? (
             <details>
-              <summary>当前分析视频提示词内容要求（可在「系统设置 → 飞书配置」修改）</summary>
-              <pre className="source-blocks">{svcCfg.analysis_prompt}</pre>
+              <summary>当前{scriptSource === 'reference_video' ? '「参考视频复刻」' : '「产品图自主设计」'}提示词（可在「系统设置 → 飞书配置」修改）</summary>
+              <pre className="source-blocks">{scriptSource === 'reference_video' ? svcCfg.replicate_prompt : svcCfg.analysis_prompt}</pre>
             </details>
           ) : (
             <p className="form-hint">提示：你尚未在系统设置中填写「分析视频提示词内容要求」，将按默认分镜改写指令执行。</p>
@@ -375,7 +385,7 @@ export function FeishuWorkbenchPanel({
                       <td><strong>{rec.product_name}</strong><small>{rec.feishu_record_id}</small></td>
                       <td>{rec.task_name}</td>
                       <td>
-                        单动作参考视频：{rec.reference_video_id ? '已入库' : '无'} · 产品参考图：{rec.product_image_ids?.length || 0} 张
+                        参考视频：{rec.reference_video_id ? '已入库' : '无'} · 产品参考图：{rec.product_image_ids?.length || 0} 张
                         {rec.reference_video_local_path ? <small>{rec.reference_video_local_path}</small> : null}
                       </td>
                       <td>{(rec.scripts || []).length} 份</td>
@@ -413,9 +423,10 @@ export function FeishuWorkbenchPanel({
               </select>
             </FormField>
             <FormField label="参考视频策略">
-              <select value={referenceVideoMode} onChange={(e) => setReferenceVideoMode(e.target.value as 'action_shot' | 'none')} disabled={busy}>
+              <select value={referenceVideoMode} onChange={(e) => setReferenceVideoMode(e.target.value as 'action_shot' | 'none' | 'combined')} disabled={busy}>
                 <option value="action_shot">单动作镜精准参考（仅指定动作镜用参考视频，其余纯产品图 · 推荐）</option>
                 <option value="none">纯产品图生成（全部镜头不传参考视频）</option>
+                <option value="combined">完整复刻参考视频（combined · 配合「参考视频复刻」脚本）</option>
               </select>
             </FormField>
           </div>
@@ -473,7 +484,7 @@ export function FeishuWorkbenchPanel({
                       </td>
                       <td><strong>{item.product_name}</strong></td>
                       <td>{item.task_name} · <Badge tone="neutral">{item.script_column}</Badge></td>
-                      <td>{item.has_reference_video ? '单动作视频✓' : '纯产品图'} / 图 {item.reference_image_count} 张</td>
+                      <td>{item.has_reference_video ? '参考视频✓' : '纯产品图'} / 图 {item.reference_image_count} 张</td>
                       <td><small>{item.script_preview}…</small></td>
                       <td>{item.already_generated ? <Badge tone="success">曾生成</Badge> : <Badge tone="primary">待生成</Badge>}</td>
                     </tr>

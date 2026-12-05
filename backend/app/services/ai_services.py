@@ -69,6 +69,7 @@ def normalize_service_settings(module, provider, base_url, options):
         except (TypeError, ValueError):
             options['script_count'] = 5
         options.setdefault('analysis_prompt', '')
+        options.setdefault('replicate_prompt', '')
         options.setdefault('local_sync_dir', r'E:\feishu_sync')
         options.setdefault('local_archive_dir', r'E:\vast视频')
     return options
@@ -91,7 +92,7 @@ def validate_configuration(module, provider, base_url, options):
         allowed = {
             'timeout', 'concurrency', 'app_id', 'bitable_url', 'app_token', 'table_id', 'view_id',
             'col_product_name', 'col_reference_video', 'col_reference_image', 'col_task_name', 'col_script_start',
-            'analysis_engine', 'analysis_prompt', 'script_count', 'local_sync_dir', 'local_archive_dir',
+            'analysis_engine', 'analysis_prompt', 'replicate_prompt', 'script_count', 'local_sync_dir', 'local_archive_dir',
         }
         eng = str(options.get('analysis_engine') or 'codex').strip().lower()
         if eng not in {'antigravity', 'codex'}:

@@ -81,6 +81,7 @@ def normalized_feishu_config(service: m.AIService) -> dict[str, Any]:
         "col_script_start": str(opts.get("col_script_start") or DEFAULT_COLUMN_MAPPING["col_script_start"]).strip(),
         "analysis_engine": engine,
         "analysis_prompt": str(opts.get("analysis_prompt") or "").strip(),
+        "replicate_prompt": str(opts.get("replicate_prompt") or "").strip(),
         "script_count": script_count,
         "local_sync_dir": str(opts.get("local_sync_dir") or r"E:\feishu_sync").strip(),
         "local_archive_dir": str(opts.get("local_archive_dir") or r"E:\vast视频").strip(),
@@ -252,6 +253,7 @@ def get_overview_status(session: Session) -> dict[str, Any]:
             "analysis_engine": cfg["analysis_engine"],
             "script_count": cfg["script_count"],
             "analysis_prompt": cfg["analysis_prompt"],
+            "replicate_prompt": cfg["replicate_prompt"],
             "local_sync_dir": cfg["local_sync_dir"],
             "local_archive_dir": cfg["local_archive_dir"],
             "columns": {
@@ -277,7 +279,13 @@ def get_overview_status(session: Session) -> dict[str, Any]:
     }
 
 
-def create_sync_job(session: Session, *, force_rerun: bool = False, engine_override: str | None = None) -> dict[str, Any]:
+def create_sync_job(
+    session: Session,
+    *,
+    force_rerun: bool = False,
+    engine_override: str | None = None,
+    script_source: str = "product_images",
+) -> dict[str, Any]:
     service, cfg, _ = get_active_feishu_service(session)
     active = session.scalar(
         select(FeishuSyncJob)
@@ -290,7 +298,10 @@ def create_sync_job(session: Session, *, force_rerun: bool = False, engine_overr
     engine = (engine_override or cfg["analysis_engine"] or "codex").strip().lower()
     if engine not in {"antigravity", "codex"}:
         engine = cfg["analysis_engine"]
-    snapshot = {**cfg, "analysis_engine": engine}
+    source = script_source if script_source in {"product_images", "reference_video"} else "product_images"
+    # The bridge reads `analysis_prompt`; pick the prompt that matches the chosen script source.
+    prompt = cfg.get("replicate_prompt", "") if source == "reference_video" else cfg["analysis_prompt"]
+    snapshot = {**cfg, "analysis_engine": engine, "script_source": source, "analysis_prompt": prompt}
     job = FeishuSyncJob(
         service_id=service.id,
         status="queued",
@@ -748,7 +759,7 @@ def start_generation_batch(
             "width": width,
             "height": height,
             "audio_mode": audio_mode if audio_mode in {"ambient_only", "mute", "auto"} else "ambient_only",
-            "reference_video_mode": reference_video_mode if reference_video_mode in {"action_shot", "none"} else "action_shot",
+            "reference_video_mode": reference_video_mode if reference_video_mode in {"action_shot", "none", "combined"} else "action_shot",
             "auto_tier_routing": bool(auto_tier_routing),
         },
         download_report_json={},
@@ -884,7 +895,8 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
     audio_mode = str(opts.get("audio_mode") or "ambient_only")
     if audio_mode not in {"ambient_only", "mute", "auto"}:
         audio_mode = "ambient_only"
-    ref_video_mode = "none" if str(opts.get("reference_video_mode") or "") == "none" else "action_shot"
+    _raw_mode = str(opts.get("reference_video_mode") or "")
+    ref_video_mode = _raw_mode if _raw_mode in {"none", "combined"} else "action_shot"
 
     # Offline parse resolution: deterministic fast-path or persisted verified cache (never calls cloud API in GPU loop)
     try:
@@ -992,7 +1004,7 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
             )
         )
         has_explicit_src = bool(explicit_src_tr and len(explicit_src_tr) == 2 and explicit_src_tr[1] > explicit_src_tr[0])
-        if tr and len(tr) == 2 and tr[1] > tr[0] and (has_explicit_src or ref_video_mode == "none"):
+        if tr and len(tr) == 2 and tr[1] > tr[0] and (has_explicit_src or ref_video_mode != "action_shot"):
             prod_meta["source_time_range"] = [float(tr[0]), float(tr[1])]
             prod_meta["source_time_range_kind"] = tr_kind
         if out_tr and len(out_tr) == 2 and out_tr[1] > out_tr[0]:
@@ -1008,6 +1020,37 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
         session.add(m.ShotDetail(shot_id=shot.id, scene_id=scene.id, source_json=detail_src))
         shots.append(shot)
     session.flush()
+
+    # Full replication (`combined`): the synced reference video is the project default for every shot,
+    # sliced per shot using the explicit SOURCE timeline (`对应原片参考`), never the output timeline.
+    if ref_video_mode == "combined" and rec.reference_video_id:
+        rv_full = session.get(m.ReferenceVideo, rec.reference_video_id)
+        if rv_full and rv_full.sha256:
+            prv_service.link_uploaded_video(session, project.id, rv_full.id)
+            full_dur = float((rv_full.metadata_json or {}).get("duration_seconds") or 5.0)
+            if full_dur <= 0.1:
+                full_dur = 5.0
+            cfg_full = prv_service.project_config(session, project.id)
+            prv_service.save_project_config(
+                session,
+                project.id,
+                ProjectReferenceVideoConfig(
+                    expected_revision=int(cfg_full.get("revision") or 0),
+                    reference_video_defaults=[
+                        MotionReferenceInput(
+                            video_id=rv_full.id,
+                            expected_revision=int(rv_full.revision or 1),
+                            source_sha256=rv_full.sha256,
+                            trim_start_seconds=0.0,
+                            trim_end_seconds=full_dur,
+                            authorized_for_motion=True,
+                            authorized_for_reference=True,
+                            reference_role="combined",
+                        )
+                    ],
+                    shot_reference_video_overrides={},
+                ),
+            )
 
     # Single-action reference video: bound ONLY to the designated core-action shot(s);
     # every other shot is explicitly pure product-image (empty override).  Never a project-wide default.
