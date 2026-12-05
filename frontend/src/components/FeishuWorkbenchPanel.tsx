@@ -40,7 +40,7 @@ const syncStatusLabels: Record<string, string> = {
   queued: '等待本机桥接认领',
   claimed: '本机桥接已认领',
   downloading: '正在拉取飞书素材至 E:\\feishu_sync',
-  analyzing: '正在分析素材并由 AI 生成分镜脚本',
+  analyzing: '正在由 AI 按产品参考图设计分镜脚本',
   writing_feishu: '正在回写脚本至飞书表格',
   completed: '同步完成',
   failed: '同步失败',
@@ -48,9 +48,8 @@ const syncStatusLabels: Record<string, string> = {
 };
 
 const refVideoModeLabels: Record<string, string> = {
+  action_shot: '单动作镜精准参考',
   none: '纯产品图生成（不传参考视频）',
-  action: '仅参考动作（action）',
-  combined: '完整复刻参考视频（combined）',
 };
 
 const batchStatusLabels: Record<string, string> = {
@@ -88,7 +87,7 @@ export function FeishuWorkbenchPanel({
   const [aspectRatio, setAspectRatio] = useState<'9:16' | '16:9'>('9:16');
   const [resolution, setResolution] = useState<'4k' | '1080p' | '720p'>('4k');
   const [audioMode, setAudioMode] = useState<'ambient_only' | 'mute' | 'auto'>('ambient_only');
-  const [referenceVideoMode, setReferenceVideoMode] = useState<'none' | 'action' | 'combined'>('none');
+  const [referenceVideoMode, setReferenceVideoMode] = useState<'action_shot' | 'none'>('action_shot');
 
   const keyOf = (item: Row) => `${item.sync_record_id}::${item.script_index}`;
 
@@ -246,7 +245,7 @@ export function FeishuWorkbenchPanel({
       <div className="section-heading compact">
         <div>
           <p className="eyebrow">飞书多维表格自动化 · {mode === 'sync' ? '同步与脚本拆解' : '批量入队生成与自动归档'}</p>
-          <h2>{mode === 'sync' ? '一键同步飞书（支持纯产品图自主分镜 / rea-video 拆解）' : '一键生成视频（自动入队 & 按产品归档至 E:\\vast视频）'}</h2>
+          <h2>{mode === 'sync' ? '一键同步飞书（仅按产品图 AI 自主设计分镜脚本）' : '一键生成视频（自动入队 & 按产品归档至 E:\\vast视频）'}</h2>
         </div>
         <div className="toolbar">
           <div className="segmented">
@@ -269,14 +268,14 @@ export function FeishuWorkbenchPanel({
         <div className="inline-notice warning" role="alert">
           <AlertTriangle size={16} />
           <p>
-            未检测到本机 Windows 桥接守护程序心跳。请在本地电脑运行 <code>E:\feishu_sync\启动飞书同步桥接.bat</code>，用于拉取附件到 <code>E:\feishu_sync</code>、调用本机 Antigravity / Codex 运行 <code>rea-video</code>，以及在整批生成完成后自动下载归档到 <code>E:\vast视频</code>。
+            未检测到本机 Windows 桥接守护程序心跳。请在本地电脑运行 <code>E:\feishu_sync\启动飞书同步桥接.bat</code>，用于拉取附件到 <code>E:\feishu_sync</code>、调用本机 Antigravity / Codex 按产品图设计分镜脚本，以及在成片完成后自动下载归档到 <code>E:\vast视频</code>。
           </p>
         </div>
       ) : (
         <p className="form-hint">
           本机同步目录：<code>{bridge.sync_dir}</code> · 归档目录：<code>{bridge.archive_dir}</code> ·
           可用引擎：{bridge.available_engines.join(' / ') || '未上报'} ·
-          rea-video：{bridge.rea_video_ready ? '已就绪' : '待安装'}
+          模式：产品图自主分镜 + 单动作参考入库
         </p>
       )}
 
@@ -303,8 +302,8 @@ export function FeishuWorkbenchPanel({
                   setEngineTouched(true);
                 }}
               >
-                <option value="antigravity">Antigravity（支持纯产品图自主分镜 / rea-video 拆解）</option>
-                <option value="codex">Codex（支持纯产品图自主分镜 / rea-video 拆解）</option>
+                <option value="antigravity">Antigravity（仅按产品图自主设计分镜）</option>
+                <option value="codex">Codex（仅按产品图自主设计分镜）</option>
               </select>
             </FormField>
             <FormField label="目标飞书表格与脚本数量">
@@ -376,7 +375,7 @@ export function FeishuWorkbenchPanel({
                       <td><strong>{rec.product_name}</strong><small>{rec.feishu_record_id}</small></td>
                       <td>{rec.task_name}</td>
                       <td>
-                        视频：{rec.reference_video_id ? '已入库' : '无（纯图模式）'} · 参考图：{rec.product_image_ids?.length || 0} 张
+                        单动作参考视频：{rec.reference_video_id ? '已入库' : '无'} · 产品参考图：{rec.product_image_ids?.length || 0} 张
                         {rec.reference_video_local_path ? <small>{rec.reference_video_local_path}</small> : null}
                       </td>
                       <td>{(rec.scripts || []).length} 份</td>
@@ -414,10 +413,9 @@ export function FeishuWorkbenchPanel({
               </select>
             </FormField>
             <FormField label="参考视频策略">
-              <select value={referenceVideoMode} onChange={(e) => setReferenceVideoMode(e.target.value as 'none' | 'action' | 'combined')} disabled={busy}>
-                <option value="none">纯产品图生成（不传参考视频 · AI 自主分镜，推荐）</option>
-                <option value="action">仅参考动作（action · 只学动作节拍，道具按产品图）</option>
-                <option value="combined">完整复刻参考视频（combined）</option>
+              <select value={referenceVideoMode} onChange={(e) => setReferenceVideoMode(e.target.value as 'action_shot' | 'none')} disabled={busy}>
+                <option value="action_shot">单动作镜精准参考（仅指定动作镜用参考视频，其余纯产品图 · 推荐）</option>
+                <option value="none">纯产品图生成（全部镜头不传参考视频）</option>
               </select>
             </FormField>
           </div>
@@ -475,7 +473,7 @@ export function FeishuWorkbenchPanel({
                       </td>
                       <td><strong>{item.product_name}</strong></td>
                       <td>{item.task_name} · <Badge tone="neutral">{item.script_column}</Badge></td>
-                      <td>{item.has_reference_video ? '视频✓' : '无视频'} / 图 {item.reference_image_count} 张</td>
+                      <td>{item.has_reference_video ? '单动作视频✓' : '纯产品图'} / 图 {item.reference_image_count} 张</td>
                       <td><small>{item.script_preview}…</small></td>
                       <td>{item.already_generated ? <Badge tone="success">曾生成</Badge> : <Badge tone="primary">待生成</Badge>}</td>
                     </tr>
@@ -509,7 +507,7 @@ export function FeishuWorkbenchPanel({
                   </div>
                 </div>
                 <p className="form-hint">
-                  进度：{latestBatch.completed_items}/{latestBatch.total_items} 已完成 · 已自动下载归档 {latestBatch.archived_items ?? 0} 条（失败 {latestBatch.failed_items}）· 参考策略：{refVideoModeLabels[latestBatch.options?.reference_video_mode || 'combined'] || latestBatch.options?.reference_video_mode || 'combined'} · 归档根目录：<code>{latestBatch.archive_dir}</code>（完成一条即按产品名称自动归档）
+                  进度：{latestBatch.completed_items}/{latestBatch.total_items} 已完成 · 已自动下载归档 {latestBatch.archived_items ?? 0} 条（失败 {latestBatch.failed_items}）· 参考策略：{refVideoModeLabels[latestBatch.options?.reference_video_mode || 'action_shot'] || latestBatch.options?.reference_video_mode || 'action_shot'} · 归档根目录：<code>{latestBatch.archive_dir}</code>（完成一条即按产品名称自动归档）
                 </p>
                 <table className="management-table">
                   <thead>

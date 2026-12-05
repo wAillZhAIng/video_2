@@ -90,7 +90,27 @@ def resolve_motion_references(session, settings, shot, values=None, *, max_slice
         eff_start = ref.trim_start_seconds
         eff_end = ref.trim_end_seconds
         auto_slice_meta = None
+        all_durs = [float(shot.duration_seconds or 3.0)]
+        # A dedicated single-action clip is bound to exactly one shot: use it directly,
+        # never re-slice it by that shot's position on the OUTPUT timeline.
+        is_direct_single_action = False
+        if ref.reference_role == "action":
+            from app.services.studio_audio_policy import get_preferences
+
+            cur_detail = session.scalar(select(m.ShotDetail).where(m.ShotDetail.shot_id == shot.id))
+            cur_prod = ((cur_detail.source_json or {}).get("production") or {}) if cur_detail else {}
+            proj_defaults = get_preferences(session, shot.project_id).get("reference_video_defaults") or []
+            cap = float(max_slice_seconds or 6.5)
+            is_direct_single_action = bool(cur_prod.get("single_action_reference")) or (
+                len(proj_defaults) == 0 and (ref.trim_end_seconds - ref.trim_start_seconds) <= cap + 1e-6
+            )
+        if is_direct_single_action:
+            cap = float(max_slice_seconds or 6.5)
+            eff_end = min(ref.trim_end_seconds, ref.trim_start_seconds + cap)
+            auto_slice_meta = {"strategy": "direct_single_action_clip", "sliced": False}
         try:
+            if is_direct_single_action:
+                raise StopIteration
             from app.services.reference_video_slicer import auto_slice_range_for_shot
 
             project_shots = list(
@@ -161,6 +181,8 @@ def resolve_motion_references(session, settings, shot, values=None, *, max_slice
             if max_slice_seconds is not None:
                 slice_kwargs["max_slice_seconds"] = float(max_slice_seconds)
             eff_start, eff_end, auto_slice_meta = auto_slice_range_for_shot(**slice_kwargs)
+        except StopIteration:
+            pass  # direct single-action clip: eff_start/eff_end already final
         except Exception:
             eff_start, eff_end = ref.trim_start_seconds, ref.trim_end_seconds
 

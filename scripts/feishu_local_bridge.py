@@ -1,4 +1,4 @@
-"""Local Windows Bridge Daemon for vast.ai video_2 <-> Feishu Bitable + rea-video (Antigravity / Codex).
+"""Local Windows Bridge Daemon for vast.ai video_2 <-> Feishu Bitable (Antigravity / Codex product-image storyboard design).
 
 Responsibilities:
 1. Maintains an SSH tunnel to vast.ai video_2 (127.0.0.1:18767) if not already reachable.
@@ -7,7 +7,7 @@ Responsibilities:
    - Reads Feishu Bitable records & ensures script columns ('脚本1'..'脚本N') exist from col 5+.
    - Downloads reference videos & reference images locally to E:\\feishu_sync\\<product>_<record_id>\\.
    - Uploads downloaded media to vast.ai video_2 (ReferenceVideo + Product library).
-   - Runs local rea-video decompose + invokes user-selected local engine (Antigravity or Codex)
+   - Invokes user-selected local engine (Antigravity or Codex) to design storyboards from product images
      to generate N distinct scripts according to the configured prompt requirements.
    - Writes '脚本1'..'脚本N' back to Feishu Bitable and reports completion to video_2.
 4. Claims finished '一键生成视频' batches (once ALL items finish):
@@ -85,12 +85,6 @@ def find_codex_exe() -> str | None:
             return str(Path(cand))
     return None
 
-
-def find_rea_video_exe() -> str | None:
-    cand = VENV_SCRIPTS / "rea-video.exe"
-    if cand.is_file():
-        return str(cand)
-    return shutil.which("rea-video")
 
 
 def load_antigravity_endpoint() -> tuple[str, str]:
@@ -357,25 +351,18 @@ def feishu_update_record(api_base: str, token: str, app_token: str, table_id: st
             raise RuntimeError(f"Feishu update record {record_id} failed: {data}")
 
 
-def run_rea_video_decompose(video_path: Path, out_dir: Path) -> Path:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    rea_exe = find_rea_video_exe()
-    if not rea_exe:
-        raise RuntimeError("本机未找到 rea-video 可执行文件，请检查 E:\\feishu_sync\\.venv")
-    env = build_tool_env()
-    cmd = [rea_exe, "decompose", str(video_path), "-o", str(out_dir)]
-    log(f"Running rea-video decompose: {' '.join(cmd)}")
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
-    if proc.returncode != 0:
-        log(f"rea-video decompose stderr: {proc.stderr[-600:]}")
-    return out_dir
+def _action_tag_rules(script_count: int) -> str:
+    return (
+        "   - **单动作参考标注（每镜必写一行）**：在每个镜头里增加字段 `动作参考：启用` 或 `动作参考：无`；\n"
+        "     全片**仅最核心的 1 个产品动作/效果演示镜头**写 `动作参考：启用`（该镜头将单独绑定一段「单动作参考视频」来带出真实动作质感），\n"
+        "     开场钩子、开盒/包装展示、产品陈列、收尾镜头一律写 `动作参考：无`（纯产品图生成）；\n"
+        "     脚本内容完全由你根据产品参考图自主设计，**不需要、也不要**写 `对应原片参考` 或任何原片时间轴。"
+    )
 
 
 def build_agent_prompt(
     *,
-    video_path: Path | None,
     image_paths: list[Path],
-    rea_out_dir: Path | None,
     output_json_path: Path,
     product_name: str,
     task_name: str,
@@ -383,20 +370,15 @@ def build_agent_prompt(
     script_count: int,
     script_cols: list[str],
     engine: str = "codex",
+    has_action_video: bool = False,
 ) -> str:
     imgs_text = "\n".join(f"- {p}" for p in image_paths) if image_paths else "- (无参考图)"
-    has_video = bool(video_path is not None and Path(video_path).is_file())
     user_req = analysis_prompt.strip() or (
         "严格保持参考图中的产品外观、颜色、材质与包装一致性，由 AI 自主设计彼此场景、人物手部/穿搭与动作节拍各不相同的带货分镜脚本。"
     )
     if engine == "antigravity":
-        read_hint = (
-            f"`rea-video decompose` 已提前跑完，结果全部位于 `{rea_out_dir}`（`VIDEO.md`、`video/*.md`、`video/shots/*.md`、`storyboard.jpg`、`shots/shot_*.jpg`），请只使用 `read_file` 查看这些图文资料与参考图即可；"
-            if has_video and rea_out_dir
-            else "本条记录为纯产品图自主分镜设计模式（无参考视频），请只使用 `read_file` 仔细查看上方全部产品参考图；"
-        )
         delivery_rule = f"""7. **极其重要（零阻塞规则）**：
-   - {read_hint}
+   - 请只使用 `read_file` 仔细查看上方全部产品参考图；
    - **禁止调用 `run_command`，禁止调用 `write_file` 或 `edit_file`（避免触发人工审批弹窗卡住流程）**；
    - 请直接在你的最终回复正文中输出一个严格合法的 ```json ... ``` 代码块（UTF-8，不要在 JSON 内加注释），结构如下：
 ```json
@@ -420,52 +402,38 @@ def build_agent_prompt(
 }}
 写完 `{output_json_path}` 后请校验该 JSON 可被 Python `json.loads` 正确解析且 `len(scripts) == {script_count}`。"""
 
-    if has_video:
-        lead = f"请查看参考视频（`rea-video` 预拆解资料）与产品参考图，并严格按用户要求生成 {script_count} 份彼此不同的成品视频分镜脚本。"
-        media_block = (
-            f"- 产品名称：{product_name}\n"
-            f"- 任务名称：{task_name}\n"
-            f"- 参考视频：{video_path}\n"
-            f"- 参考图：\n{imgs_text}\n"
-            f"- rea-video 已预拆解目录（内含 VIDEO.md、video/*.md、storyboard.jpg、shots/shot_*.jpg、breakdown.json）：{rea_out_dir}"
-        )
-        timeline_rule = """3. **双时间轴对齐与单镜时长红线（最高优先级，高于“保留原片镜头总数”）**：
-   - **单镜时长硬红线：每镜必须控制在 2.0～6.5 秒（绝不低于 2.0 秒，绝不超过 8.0 秒）**！MiniMax H3 在 `< 1.5s`（如 `0.5–0.9s`）极短片段下会出现严重仓促跳切与物理穿模；
-   - 若用户要求**AI 自主设计分镜**，则参考视频仅作动作与产品效果灵感，可自由重新设计镜头顺序与景别（无需写 `对应原片参考`）；
-   - 若用户要求**复刻原片**：合并 `< 1.5s` 极短碎切为 2.0～3.5 秒完整镜，严禁单镜跨多个无关硬切，每镜显式标注 `对应原片参考：00:XX.X-00:YY.Y`；
-   - 3～6.5 秒无硬切的连续动作完整保留在**同一镜内**不要切碎；仅当连续动作 > 7 秒必须拆镜时，相邻子镜标注相同 `连续组：...`（如 `连续组：action_1`）并写清状态延续（如 `产品状态：形变中 -> 已形变`）；禁止把全片切换时间表写进单个镜头正文中。"""
-    else:
-        lead = f"本条记录为**「纯产品图 · AI 自主分镜设计模式」**（无参考视频）。请仔细观察下方全部产品参考图，严格锁定参考图中的产品与道具外观，由你**自主创意设计 {script_count} 份彼此不同的高转化带货分镜脚本**。"
-        media_block = (
-            f"- 创作模式：纯产品图驱动 · AI 自主分镜设计（无参考视频）\n"
-            f"- 产品名称：{product_name}\n"
-            f"- 任务名称：{task_name}\n"
-            f"- 产品参考图：\n{imgs_text}"
-        )
-        timeline_rule = f"""3. **AI 自主分镜设计与单镜时长红线**：
-   - **每镜时长必须控制在 2.5～6.0 秒（绝不低于 2.0 秒，绝不超过 8.0 秒）**，每份脚本建议设计 **4～6 个镜头、总时长 14～24 秒**，节奏舒展自然、首镜有视觉钩子、中段集中展示核心产品动作与效果、尾镜清晰展示完好产品/礼盒；
-   - 无需写 `对应原片参考`；**{script_count} 份脚本必须具备明显差异**（不同的美式居家/生活场景、不同的手部/人物穿搭、不同的创意开场与交互视角）；
-   - 连续形变/核心演示动作（3～6 秒）优先保留在**同一镜内**；若连续动作跨两镜延续，必须标注相同 `连续组：action_1` 并写明前后 `产品状态`。"""
-
-    return f"""{lead}
+    action_note = (
+        "\n- 备注：本行已上传单动作参考视频，仅用于你标记 `动作参考：启用` 的那 1 个核心动作镜头；脚本请完全按产品图自主设计。"
+        if has_action_video
+        else ""
+    )
+    return f"""请仔细观察下方全部产品参考图，严格锁定参考图中的产品与道具外观，由你**自主创意设计 {script_count} 份彼此不同的高转化带货分镜脚本**（脚本仅依据产品参考图设计）。
 
 【素材路径（本机磁盘）】
-{media_block}
+- 创作模式：产品图驱动 · AI 自主分镜设计
+- 产品名称：{product_name}
+- 任务名称：{task_name}
+- 产品参考图：
+{imgs_text}{action_note}
 
 【用户提示词与脚本内容要求】
 {user_req}
 
 【输出格式与物理真实性规则（极其重要，跨所有品类通用）】
 1. 必须生成 **恰好 {script_count} 份彼此不同的分镜脚本**，分别对应飞书列：{', '.join(script_cols)}。
-2. 每份脚本文本必须直接适配 video_2 分镜解析器，采用清晰分段的分镜格式（包含简短全局风格与 `镜头1（0-3秒）`、`镜头2（3-6秒）`...，每镜明确画面主体、动作轨迹、运镜、光线、产品一致性细节、同步音效，以及 `产品状态` 与可选的 `连续组`）。
-{timeline_rule}
+2. 每份脚本文本必须直接适配 video_2 分镜解析器，采用清晰分段的分镜格式（包含简短全局风格与 `镜头1（0-3秒）`、`镜头2（3-6秒）`...，每镜明确画面主体、动作轨迹、运镜、光线、产品一致性细节、同步音效，以及 `产品状态`、`动作参考` 与可选的 `连续组`）。
+3. **AI 自主分镜设计与单镜时长红线**：
+   - **每镜时长必须控制在 2.5～6.0 秒（绝不低于 2.0 秒，绝不超过 8.0 秒）**，每份脚本建议设计 **4～6 个镜头、总时长 14～24 秒**，节奏舒展自然、首镜有视觉钩子、中段集中展示核心产品动作与效果、尾镜清晰展示完好产品/礼盒；
+   - **{script_count} 份脚本必须具备明显差异**（不同的美式居家/生活场景、不同的手部/人物穿搭、不同的创意开场与交互视角）；
+   - 连续形变/核心演示动作（3～6 秒）优先保留在**同一镜内**；若连续动作跨两镜延续，必须标注相同 `连续组：action_1` 并写明前后 `产品状态`。
+{_action_tag_rules(script_count)}
 4. **AI 友好物理简化（防透明包装嵌套穿模）**：避免在单镜内安排"开外盒 -> 开透明内盒 -> 撕透明塑料袋 -> 取出产品"等多层透明物嵌套动作，改用物理清晰的硬切结构（如 `镜头A：双手打开外包装盒展示盒内产品` -> 硬切 -> `镜头B：手部直接托举/演示裸品`），避免透明袋穿模。
 5. **正向物理忠实描写（原生 H3 仅用正向引导，禁止依赖负面词与文学夸张）**：
    - 所有材质形变与产品效果必须用**正向、自然、符合真实物理规律**的语言直接写明；
-   - 若产品本身不会掉渣飞散，**严禁使用"大面积碎裂成多角薄片 / 崩碎 / 炸开 / 碎屑 / 飞散"等夸张词**，应正面写实描述（例如"薄脆表层随按压产生细密网状裂纹但仍紧贴内部软泥，整体随指腹揉捏连贯变形为扁平泥团，表面凝聚完整、无任何碎块脱落"）；
+   - 若产品本身不会掉渣飞散，**严禁使用"大面积碎裂成多角薄片 / 崩碎 / 炸开 / 碎屑 / 飞散"等夸张词**，应正面写实描述；
    - 若产品为慢回弹/弹性材质，则如实写明松手后的自然回弹复原过程。
 6. **结构化产品状态标注（每镜附带）**：
-   - 每镜写明 `产品状态：...`（可选：`盒装` / `开盒` / `完好` / `形变中` / `已形变` / `已消耗` / `回弹复原`，或用 `->` 表示变化如 `完好 -> 形变中`、`形变中 -> 已形变`）；
+   - 每镜写明 `产品状态：...`（可选：`盒装` / `开盒` / `完好` / `形变中` / `已形变` / `已消耗` / `回弹复原`，或用 `->` 表示变化如 `完好 -> 形变中`）；
    - 仅当连续形变跨镜延续时填写相同 `连续组：group_1`，独立硬切镜头不填 `连续组`。
 {delivery_rule}
 """
@@ -483,49 +451,31 @@ def build_antigravity_batch_prompt(
         "严格保持参考图中的产品与道具外观一致性，由 AI 自主设计彼此场景、人物手部/穿搭与动作节奏各不相同的带货分镜脚本。"
     )
     items_blocks: list[str] = []
-    any_video = False
-    any_image_only = False
     for idx, row in enumerate(pending_rows, start=1):
         rid = row["rid"]
         imgs_text = "\n".join(f"  - {p}" for p in row["image_locals"]) if row["image_locals"] else "  - (无参考图)"
-        has_vid = bool(row.get("video_local") and Path(row["video_local"]).is_file())
-        if has_vid:
-            any_video = True
-            items_blocks.append(
-                f"### 第 {idx}/{len(pending_rows)} 条记录（record_id: `{rid}` · 含参考视频 + 参考图）\n"
-                f"- 产品名称：{row['product_name']}\n"
-                f"- 任务名称：{row['task_name']}\n"
-                f"- 参考视频：{row['video_local']}\n"
-                f"- 参考图：\n{imgs_text}\n"
-                f"- rea-video 已预拆解目录：{row['rea_out']}\n"
-                f"- 本条输出文件路径（位于你当前对话的 `<Artifact Directory Path>/scratch/` 内）：`scripts_{rid}.json`"
-            )
-        else:
-            any_image_only = True
-            items_blocks.append(
-                f"### 第 {idx}/{len(pending_rows)} 条记录（record_id: `{rid}` · 纯产品图 · AI 自主分镜设计模式）\n"
-                f"- 创作模式：无参考视频，请根据下方全部产品参考图自主设计镜头与动作效果\n"
-                f"- 产品名称：{row['product_name']}\n"
-                f"- 任务名称：{row['task_name']}\n"
-                f"- 产品参考图：\n{imgs_text}\n"
-                f"- 本条输出文件路径（位于你当前对话的 `<Artifact Directory Path>/scratch/` 内）：`scripts_{rid}.json`"
-            )
+        action_note = (
+            "\n- 备注：本行已上传单动作参考视频，仅用于你标记 `动作参考：启用` 的那 1 个核心动作镜头"
+            if row.get("video_local")
+            else ""
+        )
+        items_blocks.append(
+            f"### 第 {idx}/{len(pending_rows)} 条记录（record_id: `{rid}` · 产品图驱动 · AI 自主分镜设计）\n"
+            f"- 产品名称：{row['product_name']}\n"
+            f"- 任务名称：{row['task_name']}\n"
+            f"- 产品参考图：\n{imgs_text}{action_note}\n"
+            f"- 本条输出文件路径（位于你当前对话的 `<Artifact Directory Path>/scratch/` 内）：`scripts_{rid}.json`"
+        )
     tasks_section = "\n\n".join(items_blocks)
     single_note = (
         "\n   - （本批次仅 1 条记录，你也可以直接将严格合法的 ```json ... ``` 代码块输出在最终回复正文中。）"
         if len(pending_rows) == 1
         else ""
     )
-    if any_video and any_image_only:
-        intro = f"请在**当前这一个固定对话内**按顺序逐条处理本批次全部 {len(pending_rows)} 条飞书记录（批次 `{job_id}`，含参考视频行与纯产品图自主设计行），并为**每一条记录**生成恰好 {script_count} 份彼此不同的成品视频分镜脚本。"
-        read_rule = "含参考视频的行其 `rea-video decompose` 已提前跑完（位于各自 `rea_out` 目录）；纯产品图行无需读取 `rea_out`，直接用 `read_file` 查看全部产品参考图即可；请**只使用 `read_file`** 查看资料与参考图；"
-    elif any_image_only:
-        intro = f"本批次全部 {len(pending_rows)} 条记录均为**「纯产品图 · AI 自主分镜设计模式」**（批次 `{job_id}`，无参考视频）。请在**当前这一个固定对话内**按顺序逐条读取每条记录的产品参考图，严格锁定参考图中的产品与道具外观，为**每一条记录**自主创意设计恰好 {script_count} 份彼此不同的带货分镜脚本。"
-        read_rule = "本批次均为纯产品图驱动（无参考视频，无 `rea_out` 目录），请**只使用 `read_file`** 仔细查看每条记录的全部产品参考图；"
-    else:
-        intro = f"请使用 rea-video 技能，在**当前这一个固定对话内**按顺序逐条解析本批次全部 {len(pending_rows)} 条飞书参考视频记录（批次 `{job_id}`），并为**每一条记录**生成恰好 {script_count} 份彼此不同的成品视频分镜脚本。"
-        read_rule = "每条记录的 `rea-video decompose` 已提前跑完，结果位于各自的 `rea_out` 目录（`VIDEO.md`、`video/*.md`、`video/shots/*.md`、`storyboard.jpg`、`shots/shot_*.jpg`），请**只使用 `read_file`** 查看这些资料与参考图；"
-
+    intro = (
+        f"请在**当前这一个固定对话内**按顺序逐条处理本批次全部 {len(pending_rows)} 条飞书记录（批次 `{job_id}`）。"
+        f"每条记录请读取其产品参考图，严格锁定产品与道具外观，为**每一条记录**自主创意设计恰好 {script_count} 份彼此不同的带货分镜脚本（仅依据产品参考图设计）。"
+    )
     return f"""{intro}
 
 【用户提示词与脚本内容要求（全部记录均须严格遵守）】
@@ -537,19 +487,19 @@ def build_antigravity_batch_prompt(
 【输出格式与零阻塞执行规则（极其重要，跨所有品类通用）】
 1. **严格逐条执行（固定单会话）**：不要新建其他对话，不要把多条记录合并进同一个 JSON。每条记录必须生成 **恰好 {script_count} 份彼此不同的分镜脚本**，分别对应飞书列：{', '.join(script_cols)}。
 2. **分镜设计与单镜时长红线（最高优先级）**：
-   - 每份脚本文本必须直接适配 video_2 分镜解析器（简短全局风格 + `镜头1（0-3秒）`、`镜头2（3-6秒）`...，每镜明确画面主体、动作轨迹、运镜、光线、产品一致性细节、同步音效及 `产品状态`）；
-   - **硬红线：每镜时长必须在 2.0～6.5 秒内（建议 2.5～6.0 秒，绝不输出 <2.0 秒的极短碎切，绝不超过 8 秒）**！
-   - **纯产品图行（或用户要求 AI 自主设计分镜时）**：自主设计 4～6 个镜头（总长 14～24 秒），无需写 `对应原片参考`，严格保证产品/道具外观忠于参考图且 {script_count} 份脚本在场景、手部/人物与创意角度上彼此不同；
-   - **参考视频复刻行**：若原片含连续 `< 1.5s` 极短快切，合并精简为 2～3 个 2.0～3.5 秒完整动作镜，每镜注明 `对应原片参考：00:XX.X-00:YY.Y` 且不跨无关硬切；3～6.5 秒连续单动作保留在**同一镜内**不要切碎；仅当连续动作 >7 秒必须拆镜时，相邻子镜标注相同 `连续组：action_1` 并写明状态延续。
+   - 每份脚本文本必须直接适配 video_2 分镜解析器（简短全局风格 + `镜头1（0-3秒）`、`镜头2（3-6秒）`...，每镜明确画面主体、动作轨迹、运镜、光线、产品一致性细节、同步音效、`产品状态` 及 `动作参考`）；
+   - **硬红线：每镜时长必须在 2.5～6.0 秒内（绝不输出 <2.0 秒的极短碎切，绝不超过 8 秒）**，每份脚本 4～6 个镜头（总长 14～24 秒），{script_count} 份脚本在场景、手部/人物与创意角度上必须彼此不同；
+   - 无需写 `对应原片参考`；
+{_action_tag_rules(script_count)}
 3. **AI 友好物理简化 & 正向物理忠实描写**：
-   - 避免单镜内多层透明包装嵌套取出（外盒 -> 透明硬盒 -> 透明塑料袋），改用清晰硬切（开外盒展示 -> 硬切 -> 手持裸品特写/核心演示），杜绝透明袋穿模；
-   - 原生 H3 仅用正向引导，必须用**正向、自然、符合真实物理规律**的描写：产品本身无掉渣/碎屑飞散时，严禁使用"大面积碎裂成多角薄片 / 崩碎 / 炸开 / 碎屑"等夸张词，应正面写实描述（如"表层产生细密网状裂纹但仍紧贴软泥本体，整体连贯揉捏变形、凝聚完整无脱落"）；若产品为慢回弹/弹性材质则如实写明自然回弹。
+   - 避免单镜内多层透明包装嵌套取出，改用清晰硬切（开外盒展示 -> 硬切 -> 手持裸品特写/核心演示），杜绝透明袋穿模；
+   - 原生 H3 仅用正向引导：产品本身无掉渣/碎屑飞散时，严禁使用"崩碎 / 炸开 / 碎屑飞散"等夸张词，应正面写实描述；弹性/慢回弹材质如实写明自然回弹。
    - 每镜附带 `产品状态：...`（`盒装` / `开盒` / `完好` / `形变中` / `已形变` / `已消耗` / `回弹复原`，支持 `A -> B`），仅连续形变跨镜延续时填写相同 `连续组：...`。
 4. **零审批阻塞规则**：
-   - {read_rule}
+   - 请**只使用 `read_file`** 仔细查看每条记录的全部产品参考图；
    - **禁止调用 `run_command`**；
    - **禁止向 `<Artifact Directory Path>/scratch/` 以外的任何路径调用 `write_file` / `edit_file`**（写外部路径会触发人工审批弹窗卡住流程！）；
-   - 每完成第 `i` 条记录后，**立即**调用 `write_file`（`Overwrite=true`，**不要提供 `ArtifactMetadata`**）把严格合法的 UTF-8 JSON 写入你当前对话目录的 `<Artifact Directory Path>/scratch/scripts_<record_id>.json`（注意把 `<Artifact Directory Path>` 替换为你本会话真实的 Artifact Directory Path，例如 `C:\\Users\\MSI\\.gemini\\antigravity\\brain\\<你的Conversation ID>\\scratch\\scripts_<record_id>.json`），JSON 结构如下：
+   - 每完成第 `i` 条记录后，**立即**调用 `write_file`（`Overwrite=true`，**不要提供 `ArtifactMetadata`**）把严格合法的 UTF-8 JSON 写入你当前对话目录的 `<Artifact Directory Path>/scratch/scripts_<record_id>.json`（注意把 `<Artifact Directory Path>` 替换为你本会话真实的 Artifact Directory Path，例如 `C:\\\\Users\\\\MSI\\\\.gemini\\\\antigravity\\\\brain\\\\<你的Conversation ID>\\\\scratch\\\\scripts_<record_id>.json`），JSON 结构如下：
 ```json
 {{
   "record_id": "<该条记录的 record_id>",
@@ -930,7 +880,7 @@ def run_antigravity_batch_engine(
             headers=headers,
             json={
                 "title": title,
-                "tags": ["feishu-sync", "rea-video", f"batch-{job_id[-8:]}"],
+                "tags": ["feishu-sync", "image-storyboard", f"batch-{job_id[-8:]}"],
                 "prompt": [{"text": prompt}],
             },
         )
@@ -1023,7 +973,6 @@ def run_antigravity_engine(prompt: str, work_dir: Path, output_json_path: Path, 
         "task_name": title,
         "video_local": work_dir / "reference_video.mp4",
         "image_locals": [],
-        "rea_out": work_dir / "rea_out",
         "scripts_out_path": output_json_path,
     }
     run_antigravity_batch_engine(
@@ -1205,7 +1154,7 @@ def process_sync_job(claimed: dict[str, Any]) -> None:
             processed += 1
             post_progress(job_id, processed_records=processed, log=f"已完成行 {rid_w}（{prod_w}），{len(scripts)} 份脚本已回写飞书")
 
-        # Phase 1: Download & upload all media, reuse finished rows, pre-run rea-video decompose
+        # Phase 1: Download & upload all media, reuse finished rows
         for rec in records:
             rid = str(rec.get("record_id") or "")
             if checkpoint.has_stage(rid, "server_ack") and not force_rerun:
@@ -1294,9 +1243,9 @@ def process_sync_job(claimed: dict[str, Any]) -> None:
                 post_progress(job_id, processed_records=processed, log=f"行 {rid}（{product_name}）飞书已有 {len(existing_scripts)} 份脚本，已复用")
                 continue
 
-            if not video_local and not image_locals:
+            if not image_locals:
                 processed += 1
-                post_progress(job_id, processed_records=processed, log=f"行 {rid}（{product_name}）既无参考视频也无产品参考图，跳过")
+                post_progress(job_id, processed_records=processed, log=f"行 {rid}（{product_name}）缺少产品参考图，跳过（同步脚本仅依据产品参考图设计）")
                 continue
 
             # 4. Reuse cached local scripts_out.json if complete (unless force_rerun)
@@ -1308,7 +1257,6 @@ def process_sync_job(claimed: dict[str, Any]) -> None:
                 "rec_dir": rec_dir,
                 "video_local": video_local,
                 "image_locals": image_locals,
-                "rea_out": (rec_dir / "rea_out") if video_local else None,
                 "scripts_out_path": scripts_out_path,
             }
             if scripts_out_path.is_file() and not force_rerun:
@@ -1321,27 +1269,13 @@ def process_sync_job(claimed: dict[str, Any]) -> None:
                 except Exception:
                     pass
 
-            # Pre-run rea-video decompose ONLY when a reference video is attached
-            if video_local is not None:
-                post_progress(
-                    job_id,
-                    status="analyzing",
-                    current_record_id=rid,
-                    current_stage=f"正在预拆解「{product_name}」参考视频（rea-video decompose）…",
-                    log=f"启动 rea-video decompose ({rid} / {video_local.name})",
-                )
-                rea_out = row_info["rea_out"]
-                assert rea_out is not None
-                if not (rea_out / "breakdown.json").is_file() or force_rerun:
-                    run_rea_video_decompose(video_local, rea_out)
-            else:
-                post_progress(
-                    job_id,
-                    status="analyzing",
-                    current_record_id=rid,
-                    current_stage=f"纯产品图模式：准备由 AI 根据 {len(image_locals)} 张产品图自主设计「{product_name}」分镜脚本…",
-                    log=f"行 {rid}（{product_name}）进入纯产品图自主分镜设计模式（共 {len(image_locals)} 张参考图，无参考视频）",
-                )
+            post_progress(
+                job_id,
+                status="analyzing",
+                current_record_id=rid,
+                current_stage=f"准备由 AI 根据 {len(image_locals)} 张产品图自主设计「{product_name}」分镜脚本…",
+                log=f"行 {rid}（{product_name}）按产品图自主设计分镜（产品图 {len(image_locals)} 张；单动作参考视频：{'已入库' if video_local else '无'}）",
+            )
             pending_rows.append(row_info)
 
         # Phase 2: Generate scripts for ALL pending rows using ONE fixed conversation for this batch
@@ -1374,9 +1308,7 @@ def process_sync_job(claimed: dict[str, Any]) -> None:
                         log=stage_note,
                     )
                     prompt = build_agent_prompt(
-                        video_path=row["video_local"],
                         image_paths=row["image_locals"],
-                        rea_out_dir=row["rea_out"],
                         output_json_path=row["scripts_out_path"],
                         product_name=product_name,
                         task_name=task_name,
@@ -1384,6 +1316,7 @@ def process_sync_job(claimed: dict[str, Any]) -> None:
                         script_count=script_count,
                         script_cols=script_cols,
                         engine="codex",
+                        has_action_video=bool(row.get("video_local")),
                     )
                     summary, scripts, new_tid = run_codex_engine(
                         prompt,
@@ -1973,8 +1906,8 @@ def send_heartbeat() -> None:
         "sync_dir": str(SYNC_DIR_DEFAULT),
         "archive_dir": str(ARCHIVE_DIR_DEFAULT),
         "available_engines": engines,
-        "rea_video_ready": bool(find_rea_video_exe()),
-        "meta": {"codex_exe": find_codex_exe() or "", "rea_video_exe": find_rea_video_exe() or ""},
+        "rea_video_ready": False,
+        "meta": {"codex_exe": find_codex_exe() or ""},
     }
     httpx.post(f"{VIDEO2_API_URL}/api/feishu/bridge/heartbeat", json=payload, timeout=5.0)
 
@@ -1996,7 +1929,7 @@ def main() -> None:
     ARCHIVE_DIR_DEFAULT.mkdir(parents=True, exist_ok=True)
     tunnel = _TUNNEL
     log(f"video2_bridge starting | api={VIDEO2_API_URL} | sync_dir={SYNC_DIR_DEFAULT} | archive_dir={ARCHIVE_DIR_DEFAULT}")
-    log(f"Detected tools: codex={find_codex_exe()} | rea-video={find_rea_video_exe()} | antigravity_ready={check_antigravity_reachable()}")
+    log(f"Detected tools: codex={find_codex_exe()} | antigravity_ready={check_antigravity_reachable()}")
     start_heartbeat_thread()
 
     while True:

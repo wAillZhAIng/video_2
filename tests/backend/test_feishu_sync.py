@@ -395,88 +395,143 @@ def test_feishu_batch_audio_mode_ambient_and_mute_strip_music_and_pause_running(
         assert run.status == "paused"
 
 
-def test_feishu_reference_video_modes_none_action_combined(client, tmp_path: Path):
-    """Verify reference_video_mode='none' strips reference video while 'action' and 'combined' pass exact reference_role."""
-    import hashlib
-    from unittest.mock import patch
-    from app import models as m
-    from app.services import feishu_orchestrator as svc
-    from app.services import project_reference_videos as prv_service
 
-    Session = client.app.state.session_factory
-    settings = client.app.state.settings
-    sample_script = """【全局设定】
+_ACTION_SHOT_SCRIPT_TAGGED = """【全局设定】
 风格：美式居家自然光产品广告。
 
 镜头1（0-4秒）
 - 场景：阳光洒在浅色木桌上。
-- 画面内容：欧美年轻女性双手展示产品。
-- 产品状态：完好
+- 画面内容：欧美年轻女性双手展示盒装产品。
+- 产品状态：盒装
+- 动作参考：无
 
 镜头2（4-8秒）
+- 场景：厨房岛台。
+- 画面内容：双手把完好的产品托在掌心旋转展示。
+- 产品状态：完好
+- 动作参考：无
+
+镜头3（8-12秒）
 - 场景：特写桌面。
-- 画面内容：缓慢按压产品展示弹性形变。
+- 画面内容：手指缓慢按压揉捏产品展示弹性形变。
 - 产品状态：完好 -> 形变中
+- 动作参考：启用
 """
-    rv_rel = "reference_videos/test_ref_mode.mp4"
+
+_ACTION_SHOT_SCRIPT_UNTAGGED = _ACTION_SHOT_SCRIPT_TAGGED.replace("- 动作参考：无\n", "").replace("- 动作参考：启用\n", "")
+
+
+def _make_action_record(client, suffix: str, script: str):
+    import hashlib
+
+    settings = client.app.state.settings
+    Session = client.app.state.session_factory
+    rv_rel = f"reference_videos/test_action_{suffix}.mp4"
     rv_file = settings.media_root / rv_rel
     rv_file.parent.mkdir(parents=True, exist_ok=True)
-    rv_bytes = b"fake-mp4-data-for-mode-test"
+    rv_bytes = f"fake-mp4-{suffix}".encode()
     rv_file.write_bytes(rv_bytes)
-    rv_sha = hashlib.sha256(rv_bytes).hexdigest()
-
     with Session() as s:
         rv = m.ReferenceVideo(
-            name="demo_ref.mp4",
-            filename="demo_ref.mp4",
+            name=f"action_{suffix}.mp4",
+            filename=f"action_{suffix}.mp4",
             relative_path=rv_rel,
-            sha256=rv_sha,
+            sha256=hashlib.sha256(rv_bytes).hexdigest(),
             state="active",
-            metadata_json={"duration_seconds": 12.0, "width": 576, "height": 1024},
+            metadata_json={"duration_seconds": 5.0, "width": 576, "height": 1024},
         )
         s.add(rv)
         s.flush()
         rec = m.FeishuSyncRecord(
-            feishu_app_token="app_refmode",
-            feishu_table_id="tbl_refmode",
-            feishu_record_id="rec_refmode_1",
+            feishu_app_token=f"app_{suffix}",
+            feishu_table_id=f"tbl_{suffix}",
+            feishu_record_id=f"rec_{suffix}",
             product_name="圣诞树捏捏乐",
-            task_name="纯图与模式测试",
+            task_name=f"单动作测试{suffix}",
             reference_video_id=rv.id,
-            scripts_json=[{"index": 1, "column": "脚本1", "text": sample_script}],
+            scripts_json=[{"index": 1, "column": "脚本1", "text": script}],
         )
         s.add(rec)
         s.commit()
-
-        for mode_name in ("none", "action", "combined"):
-            batch_dto = svc.start_generation_batch(
-                s,
-                selections=[{"sync_record_id": rec.id, "script_index": 1}],
-                include_already_generated=True,
-                refresh_from_feishu=False,
-                reference_video_mode=mode_name,
-            )
-            assert batch_dto["options"]["reference_video_mode"] == mode_name
-            batch_obj = s.get(m.FeishuGenerationBatch, batch_dto["id"])
-            item_obj = s.query(m.FeishuGenerationQueueItem).filter_by(batch_id=batch_obj.id).one()
-
-            from types import SimpleNamespace
-            with patch("app.services.studio_pipeline.create_pipeline", return_value=SimpleNamespace(id=f"run_{mode_name}")):
-                svc._prepare_and_start_queue_item(s, settings, batch_obj, item_obj)
-            s.flush()
-            assert item_obj.project_id
-            cfg = prv_service.project_config(s, item_obj.project_id)
-            defaults = cfg.get("reference_video_defaults") or []
-            if mode_name == "none":
-                assert defaults == [], f"Expected zero reference videos in mode=none, got {defaults}"
-            else:
-                assert len(defaults) == 1
-                assert defaults[0]["video_id"] == rv.id
-                assert defaults[0]["reference_role"] == mode_name
+        return rec.id, rv.id
 
 
-def test_bridge_image_only_prompts_format_cleanly(tmp_path: Path):
-    """Verify local bridge prompts support pure product-image rows without reference video or unformatted placeholders."""
+def _run_action_batch(client, rec_id: str, mode: str):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    settings = client.app.state.settings
+    Session = client.app.state.session_factory
+    with Session() as s:
+        dto = svc.start_generation_batch(
+            s,
+            selections=[{"sync_record_id": rec_id, "script_index": 1}],
+            include_already_generated=True,
+            refresh_from_feishu=False,
+            reference_video_mode=mode,
+        )
+        assert dto["options"]["reference_video_mode"] == mode
+        batch_obj = s.get(m.FeishuGenerationBatch, dto["id"])
+        item_obj = s.query(m.FeishuGenerationQueueItem).filter_by(batch_id=batch_obj.id).one()
+        with patch("app.services.studio_pipeline.create_pipeline", return_value=SimpleNamespace(id=f"run_{mode}")):
+            svc._prepare_and_start_queue_item(s, settings, batch_obj, item_obj)
+        s.commit()
+        return item_obj.project_id
+
+
+def _shot_overrides(client, project_id: str):
+    from app.services import project_reference_videos as prv_service
+
+    with client.app.state.session_factory() as s:
+        cfg = prv_service.project_config(s, project_id)
+        shots = list(s.query(m.StoryboardShot).filter_by(project_id=project_id).order_by(m.StoryboardShot.order))
+        return cfg, shots
+
+
+def test_action_shot_mode_binds_clip_only_to_tagged_shot(client):
+    from app.services.motion_references import resolve_motion_references
+
+    rec_id, rv_id = _make_action_record(client, "tagged", _ACTION_SHOT_SCRIPT_TAGGED)
+    pid = _run_action_batch(client, rec_id, "action_shot")
+    cfg, shots = _shot_overrides(client, pid)
+    assert len(shots) == 3
+    assert cfg.get("reference_video_defaults") == []
+    ov = cfg["shot_reference_video_overrides"]
+    assert ov[shots[0].id] == [] and ov[shots[1].id] == []
+    assert len(ov[shots[2].id]) == 1
+    ref = ov[shots[2].id][0]
+    assert ref["reference_role"] == "action" and ref["video_id"] == rv_id
+    assert ref["trim_start_seconds"] == 0.0 and ref["trim_end_seconds"] == 5.0
+    with client.app.state.session_factory() as s:
+        resolved = resolve_motion_references(s, client.app.state.settings, s.get(m.StoryboardShot, shots[2].id))
+    assert len(resolved) == 1
+    assert resolved[0]["trim_start_seconds"] == 0.0 and resolved[0]["trim_end_seconds"] == 5.0
+
+
+def test_action_shot_mode_infers_single_core_action_shot_when_untagged(client):
+    rec_id, rv_id = _make_action_record(client, "untagged", _ACTION_SHOT_SCRIPT_UNTAGGED)
+    pid = _run_action_batch(client, rec_id, "action_shot")
+    cfg, shots = _shot_overrides(client, pid)
+    ov = cfg["shot_reference_video_overrides"]
+    bound = [s.id for s in shots if ov.get(s.id)]
+    assert bound == [shots[2].id]
+
+
+def test_none_mode_binds_no_reference_video(client):
+    rec_id, _ = _make_action_record(client, "none", _ACTION_SHOT_SCRIPT_TAGGED)
+    pid = _run_action_batch(client, rec_id, "none")
+    cfg, shots = _shot_overrides(client, pid)
+    assert cfg.get("reference_video_defaults") == []
+    assert not any(cfg["shot_reference_video_overrides"].get(s.id) for s in shots)
+
+
+def test_generate_api_rejects_removed_modes(client):
+    for legacy in ("combined", "action"):
+        r = client.post("/api/feishu/generate", json={"refresh_from_feishu": False, "reference_video_mode": legacy})
+        assert r.status_code == 422, (legacy, r.text)
+
+
+def test_bridge_prompts_are_product_image_only_with_action_tags(tmp_path: Path):
     import importlib.util
 
     bridge_path = Path(__file__).resolve().parents[2] / "scripts" / "feishu_local_bridge.py"
@@ -484,46 +539,41 @@ def test_bridge_image_only_prompts_format_cleanly(tmp_path: Path):
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    assert not hasattr(mod, "run_rea_video_decompose")
+    assert not hasattr(mod, "find_rea_video_exe")
 
     img1 = tmp_path / "ref_img_01.png"
-    img2 = tmp_path / "ref_img_02.png"
     img1.write_bytes(b"png1")
-    img2.write_bytes(b"png2")
+    for engine in ("codex", "antigravity"):
+        p = mod.build_agent_prompt(
+            image_paths=[img1],
+            output_json_path=tmp_path / "scripts_out.json",
+            product_name="圣诞树捏捏乐",
+            task_name="t",
+            analysis_prompt="欧美居家自然光",
+            script_count=3,
+            script_cols=["脚本1", "脚本2", "脚本3"],
+            engine=engine,
+            has_action_video=True,
+        )
+        assert "rea-video" not in p and "rea_out" not in p
+        assert "动作参考：启用" in p and "动作参考：无" in p
+        assert "{script_count}" not in p and str(img1) in p
 
-    p_codex = mod.build_agent_prompt(
-        video_path=None,
-        image_paths=[img1, img2],
-        rea_out_dir=None,
-        output_json_path=tmp_path / "scripts_out.json",
-        product_name="圣诞树捏捏乐",
-        task_name="纯产品图测试",
-        analysis_prompt="欧美居家自然光",
-        script_count=3,
-        script_cols=["脚本1", "脚本2", "脚本3"],
-        engine="codex",
-    )
-    assert "纯产品图" in p_codex
-    assert "{script_count}" not in p_codex
-    assert "3 份脚本必须具备明显差异" in p_codex
-    assert str(img1) in p_codex
-
-    p_batch = mod.build_antigravity_batch_prompt(
+    pb = mod.build_antigravity_batch_prompt(
         pending_rows=[{
-            "rid": "rec_img_only",
-            "product_name": "圣诞树捏捏乐",
-            "task_name": "纯图自主设计",
-            "video_local": None,
-            "image_locals": [img1, img2],
-            "rea_out": None,
-            "scripts_out_path": tmp_path / "scripts_out.json",
+            "rid": "rec1", "product_name": "圣诞树捏捏乐", "task_name": "t",
+            "video_local": tmp_path / "v.mp4", "image_locals": [img1], "scripts_out_path": tmp_path / "o.json",
         }],
-        analysis_prompt="欧美居家自然光",
-        script_count=3,
-        script_cols=["脚本1", "脚本2", "脚本3"],
-        job_id="job_test_001",
+        analysis_prompt="x", script_count=3, script_cols=["脚本1", "脚本2", "脚本3"], job_id="job1",
     )
-    assert "纯产品图" in p_batch
-    assert "无参考视频" in p_batch
-    assert "rea_out" not in p_batch or "无 `rea_out` 目录" in p_batch
-    assert "{script_count}" not in p_batch
+    assert "rea-video" not in pb and "rea_out" not in pb
+    assert "动作参考：启用" in pb and "{script_count}" not in pb
 
+
+def test_parser_extracts_action_reference_flags():
+    from app.services.parser import DeterministicScriptParser
+
+    parsed = DeterministicScriptParser().parse(_ACTION_SHOT_SCRIPT_TAGGED)
+    assert parsed["shot_action_reference_flags"] == [False, False, True]
+    assert all("动作参考" not in s["visual_prompt"] for s in parsed["shots"])

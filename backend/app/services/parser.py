@@ -118,6 +118,13 @@ _STATE_KEYS = ("产品状态", "物品状态", "形变状态")
 _CONTINUITY_KEYS = ("连续组", "连续动作组", "接续组")
 _SOURCE_REF_KEYS = ("对应原片参考", "原片参考", "原片时间", "原片时间段", "参考原片", "参考片段", "source_time_range")
 _SOURCE_RANGE_EXTRACT_RE = re.compile(_TIME_RANGE_INNER)
+_ACTION_REF_KEYS = ("动作参考", "参考动作", "单动作参考", "动作视频参考", "action_reference")
+_ACTION_REF_TRUE_RE = re.compile(
+    r"^(?:启用|开启|是|需要|使用|true|yes|1|on|single_action|enable|enabled)(?:\b|$|[（(，,。；;])", re.IGNORECASE
+)
+_ACTION_REF_FALSE_RE = re.compile(
+    r"^(?:无|否|关闭|禁用|不用|不使用|不启用|false|no|0|off|none|disable|disabled)(?:\b|$|[（(，,。；;])", re.IGNORECASE
+)
 _CAMERA_KEYS = ("摄影与构图", "运镜", "运镜/衔接", "运镜与衔接", "运镜与光线", "景别与运镜")
 _LIGHTING_KEYS = ("照明与氛围", "光线", "光线与产品细节", "光线/产品细节", "光线与音效", "运镜与光线")
 _VISUAL_PRIORITY_KEYS = ("画面提示词", "画面", "提示词")
@@ -468,6 +475,7 @@ class DeterministicScriptParser(ScriptParser):
         shot_time_ranges = []
         shot_time_range_sources = []
         explicit_metas = []
+        shot_action_reference_flags: list[bool | None] = []
         for i, (header, block_lines) in enumerate(blocks):
             shot = self._parse_block(
                 header,
@@ -496,6 +504,7 @@ class DeterministicScriptParser(ScriptParser):
                 shot_time_ranges.append(None)
                 shot_time_range_sources.append("none")
             explicit_metas.append(self._extract_block_continuity_meta(block_lines))
+            shot_action_reference_flags.append(self._extract_block_action_reference_flag(block_lines))
 
         warnings = [] if has_explicit_headers else ["未发现明确分镜标记，已按段落规则拆分"]
         if max_shot_seconds is not None and max_shot_seconds > 0:
@@ -509,11 +518,13 @@ class DeterministicScriptParser(ScriptParser):
                     "source_time_ranges": source_time_ranges,
                     "output_time_ranges": output_time_ranges,
                     "shot_time_range_sources": shot_time_range_sources,
+                    "shot_action_reference_flags": shot_action_reference_flags,
                 },
             )
             source_time_ranges = split_extra["source_time_ranges"]
             output_time_ranges = split_extra["output_time_ranges"]
             shot_time_range_sources = split_extra["shot_time_range_sources"]
+            shot_action_reference_flags = split_extra["shot_action_reference_flags"]
             if split_count:
                 warnings.append(f"已自动将 {split_count} 个超长分镜拆分为 <= {max_shot_seconds:g}s 子镜")
 
@@ -535,6 +546,7 @@ class DeterministicScriptParser(ScriptParser):
             "output_time_ranges": output_time_ranges,
             "shot_time_range_sources": shot_time_range_sources,
             "shot_continuity": shot_continuity,
+            "shot_action_reference_flags": shot_action_reference_flags,
             "warnings": warnings,
         }
 
@@ -606,6 +618,7 @@ class DeterministicScriptParser(ScriptParser):
                     or key in _STATE_KEYS
                     or key in _CONTINUITY_KEYS
                     or key in _SOURCE_REF_KEYS
+                    or key in _ACTION_REF_KEYS
                     or any(nk in key for nk in _NEGATIVE_KEYS)
                 ):
                     continue
@@ -682,6 +695,28 @@ class DeterministicScriptParser(ScriptParser):
                         b_v = _parse_time_token(rm.group(2))
                         if a_v is not None and b_v is not None and b_v > a_v and a_v >= 0.0:
                             return [a_v, b_v]
+        return None
+
+    @staticmethod
+    def _extract_block_action_reference_flag(lines: list[str]) -> bool | None:
+        """Return True/False when a shot explicitly enables/disables the single-action reference video."""
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line or _SECTION_DIVIDER_LINE.match(line):
+                continue
+            for segment in _split_inline_subfields(line):
+                unbulleted = _BULLET_PREFIX_RE.sub("", segment.strip())
+                match = FIELD_LINE.match(unbulleted) if unbulleted else None
+                if not match:
+                    continue
+                key = match.group(1).strip()
+                val = match.group(2).strip()
+                if key not in _ACTION_REF_KEYS or not val:
+                    continue
+                if _ACTION_REF_FALSE_RE.match(val):
+                    return False
+                if _ACTION_REF_TRUE_RE.match(val):
+                    return True
         return None
 
     @staticmethod

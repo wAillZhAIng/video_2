@@ -47,7 +47,7 @@ from app.services.resilience import (
 logger = logging.getLogger(__name__)
 
 SEGMENTER_VERSION = "seg-v1"
-PARSER_VERSION = "det-v3"
+PARSER_VERSION = "det-v4"
 PROMPT_TEMPLATE_VERSION = "norm-prompt-v1"
 SCHEMA_VERSION = "norm-schema-v1"
 

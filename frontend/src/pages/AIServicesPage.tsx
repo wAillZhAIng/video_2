@@ -56,7 +56,7 @@ function providerDefaults(module:string,provider:string,defaults:Record<string,s
       col_task_name:'任务名称',
       col_script_start:'脚本1',
       analysis_engine:'codex',
-      analysis_prompt:'保持参考图中的产品外观完全一致，基于参考视频的分镜节奏与动作，改写为不同室内场景、不同手部肤色与服装袖口、时长16-20秒的带货视频分镜脚本。',
+      analysis_prompt:'保持参考图中的产品外观完全一致，仅依据产品参考图自主设计不同室内场景、不同手部肤色与服装袖口、时长14-24秒的带货视频分镜脚本，并在最核心的产品动作镜头标注「动作参考：启用」，其余镜头标注「动作参考：无」。',
       script_count:5,
       local_sync_dir:'E:\\feishu_sync',
       local_archive_dir:'E:\\vast视频',
@@ -138,9 +138,9 @@ export function AIServicesPage({embedded=false}:{embedded?:boolean}={}) {
         <FormField label="飞书 App ID" required><input required value={String(form.settings.app_id || '')} placeholder="cli_xxxxxxxxxxxx" onChange={event => option('app_id', event.target.value)}/></FormField>
         <FormField label="飞书 Open API 地址"><input type="url" value={form.base_url || 'https://open.feishu.cn'} onChange={event => changeBase(event.target.value)}/></FormField>
         <div className="form-span-2 service-key">{editing?.has_api_key ? <><p>飞书 App Secret：*** · 已加密安全配置</p><label><input type="checkbox" checked={form.replaceKey} onChange={event => setForm({ ...form, replaceKey: event.target.checked, api_key: '' })}/>更换 App Secret</label><button type="button" className="button button-ghost button-small" onClick={() => setClearTarget(editing)}>清除密钥</button></> : null}{!editing?.has_api_key || form.replaceKey ? <FormField label="飞书 App Secret" required={!editing?.has_api_key} hint="采用本地主密钥加密保存，绝不明文落库"><input type="password" required={!editing?.has_api_key} autoComplete="new-password" value={form.api_key} onChange={event => setForm({ ...form, api_key: event.target.value })}/></FormField> : null}</div>
-        <FormField label="视频分析执行引擎" required hint="点击「一键同步飞书」时自动调用所选客户端的 rea-video 拆解视频并写脚本"><select value={String(form.settings.analysis_engine || 'codex')} onChange={event => option('analysis_engine', event.target.value)}><option value="antigravity">Antigravity（本机 rea-video）</option><option value="codex">Codex（本机 rea-video）</option></select></FormField>
+        <FormField label="视频分析执行引擎" required hint="点击「一键同步飞书」时自动调用所选客户端，仅依据产品参考图自主设计分镜脚本"><select value={String(form.settings.analysis_engine || 'codex')} onChange={event => option('analysis_engine', event.target.value)}><option value="antigravity">Antigravity（按产品图设计分镜）</option><option value="codex">Codex（按产品图设计分镜）</option></select></FormField>
         <FormField label="脚本数量 N（第5列起自动生成对应脚本列）" required><input type="number" min={1} max={20} step={1} required value={String(form.settings.script_count ?? 5)} onChange={event => option('script_count', Math.max(1, Math.min(20, Number(event.target.value) || 1)))}/></FormField>
-        <div className="form-span-2"><FormField label="分析视频提示词内容要求" hint="填写你想让 Antigravity / Codex 结合 rea-video 拆解参考视频后生成不同脚本的具体指令要求"><textarea rows={5} value={String(form.settings.analysis_prompt || '')} placeholder="例如：保持参考图产品外观完全一致，基于参考视频节奏改写为不同室内场景、肤色手部与服装袖口、时长16-20秒的带货脚本…" onChange={event => option('analysis_prompt', event.target.value)}/></FormField></div>
+        <div className="form-span-2"><FormField label="分析视频提示词内容要求" hint="填写你想让 Antigravity / Codex 仅按产品参考图自主设计不同脚本的具体指令要求"><textarea rows={5} value={String(form.settings.analysis_prompt || '')} placeholder="例如：保持参考图产品外观完全一致，自主设计不同室内场景、肤色手部与服装袖口、时长14-24秒的带货脚本，核心动作镜标注「动作参考：启用」…" onChange={event => option('analysis_prompt', event.target.value)}/></FormField></div>
         <FormField label="产品名称列（用于归档子文件夹命名）"><input value={String(form.settings.col_product_name || '产品名称')} onChange={event => option('col_product_name', event.target.value)}/></FormField>
         <FormField label="参考视频列"><input value={String(form.settings.col_reference_video || '参考视频')} onChange={event => option('col_reference_video', event.target.value)}/></FormField>
         <FormField label="参考图列"><input value={String(form.settings.col_reference_image || '参考图')} onChange={event => option('col_reference_image', event.target.value)}/></FormField>

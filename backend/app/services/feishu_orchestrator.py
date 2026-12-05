@@ -683,7 +683,7 @@ def start_generation_batch(
     width: int = 576,
     height: int = 1024,
     audio_mode: str = "ambient_only",
-    reference_video_mode: str = "none",
+    reference_video_mode: str = "action_shot",
     auto_tier_routing: bool = True,
 ) -> dict[str, Any]:
     archive_dir = r"E:\vast视频"
@@ -748,7 +748,7 @@ def start_generation_batch(
             "width": width,
             "height": height,
             "audio_mode": audio_mode if audio_mode in {"ambient_only", "mute", "auto"} else "ambient_only",
-            "reference_video_mode": reference_video_mode if reference_video_mode in {"none", "action", "combined"} else "none",
+            "reference_video_mode": reference_video_mode if reference_video_mode in {"action_shot", "none"} else "action_shot",
             "auto_tier_routing": bool(auto_tier_routing),
         },
         download_report_json={},
@@ -820,6 +820,46 @@ def trigger_batch_redownload(session: Session, batch_id: str) -> dict[str, Any]:
     return batch_dto(session, batch)
 
 
+def _select_single_action_target_shot_ids(shots, action_flags, shot_states_by_id, is_no_product_fn) -> set[str]:
+    """Pick the shot(s) that receive the single-action reference video.
+
+    Explicit `动作参考：启用` tags win. If every eligible shot says `无`, none is chosen.
+    With no tags at all, exactly one core-action shot is inferred.
+    """
+    import re as _re
+
+    eligible = [
+        (idx, s) for idx, s in enumerate(shots)
+        if not is_no_product_fn(s.visual_prompt)
+    ]
+    flag_of = lambda idx: action_flags[idx] if idx < len(action_flags) else None  # noqa: E731
+    enabled = {s.id for idx, s in eligible if flag_of(idx) is True}
+    if enabled:
+        return enabled
+    candidates = [(idx, s) for idx, s in eligible if flag_of(idx) is not False]
+    if not candidates:
+        return set()
+    cue = _re.compile(r"按压|挤压|揉捏|捏|拉扯|拉伸|回弹|弹跳|旋转|操作|演示|挤出|撕开|squeeze|press|knead|squish|stretch|rebound", _re.IGNORECASE)
+    best_id, best_score = None, None
+    for idx, s in candidates:
+        st = shot_states_by_id.get(s.id) or {}
+        states = {str(st.get("state_before") or ""), str(st.get("state_after") or ""), str(st.get("state") or "")}
+        score = 0
+        if states & {"deforming", "deformed", "rebounding"}:
+            score += 4
+        if cue.search(f"{s.visual_prompt or ''} {s.action or ''}"):
+            score += 3
+        if states & {"boxed", "unboxing"}:
+            score -= 3
+        if 0 < idx < len(shots) - 1:
+            score += 1
+        if best_score is None or score > best_score:
+            best_id, best_score = s.id, score
+    if best_id is None:
+        return set()
+    return {best_id}
+
+
 def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGenerationBatch, item: FeishuGenerationQueueItem) -> None:
     from app.api.routes import approve_record
     from app.schemas import ApprovalRequest
@@ -844,9 +884,7 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
     audio_mode = str(opts.get("audio_mode") or "ambient_only")
     if audio_mode not in {"ambient_only", "mute", "auto"}:
         audio_mode = "ambient_only"
-    ref_video_mode = str(opts.get("reference_video_mode") or "combined")
-    if ref_video_mode not in {"none", "action", "combined"}:
-        ref_video_mode = "none"
+    ref_video_mode = "none" if str(opts.get("reference_video_mode") or "") == "none" else "action_shot"
 
     # Offline parse resolution: deterministic fast-path or persisted verified cache (never calls cloud API in GPU loop)
     try:
@@ -917,6 +955,7 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
     parsed_output_ranges = list(parsed.get("output_time_ranges") or [])
     parsed_range_sources = list(parsed.get("shot_time_range_sources") or [])
     parsed_continuity = list(parsed.get("shot_continuity") or [])
+    parsed_action_flags = list(parsed.get("shot_action_reference_flags") or [])
     if len(parsed_continuity) != len(parsed["shots"]):
         parsed_continuity = infer_sequence_product_states(parsed["shots"], time_ranges=parsed_ranges)
 
@@ -952,11 +991,14 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
                 else "output_header"
             )
         )
-        if tr and len(tr) == 2 and tr[1] > tr[0]:
+        has_explicit_src = bool(explicit_src_tr and len(explicit_src_tr) == 2 and explicit_src_tr[1] > explicit_src_tr[0])
+        if tr and len(tr) == 2 and tr[1] > tr[0] and (has_explicit_src or ref_video_mode == "none"):
             prod_meta["source_time_range"] = [float(tr[0]), float(tr[1])]
             prod_meta["source_time_range_kind"] = tr_kind
         if out_tr and len(out_tr) == 2 and out_tr[1] > out_tr[0]:
             prod_meta["output_time_range"] = [float(out_tr[0]), float(out_tr[1])]
+        if idx_s < len(parsed_action_flags) and parsed_action_flags[idx_s] is not None:
+            prod_meta["action_reference_enabled"] = bool(parsed_action_flags[idx_s])
         st = parsed_continuity[idx_s] if idx_s < len(parsed_continuity) else None
         if isinstance(st, dict):
             prod_meta["product_state"] = st
@@ -967,42 +1009,72 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
         shots.append(shot)
     session.flush()
 
-    # Bind synced reference video according to batch reference_video_mode:
-    # - "none": pure product-image mode (do NOT bind reference video; AI-designed script + <Picture 1..N> + AddGuide)
-    # - "action": bind reference video with reference_role="action" (action/motion timing only)
-    # - "combined": bind reference video with reference_role="combined" (full reference)
+    # Single-action reference video: bound ONLY to the designated core-action shot(s);
+    # every other shot is explicitly pure product-image (empty override).  Never a project-wide default.
     rv_obj = (
         session.get(m.ReferenceVideo, rec.reference_video_id)
-        if (ref_video_mode != "none" and rec.reference_video_id)
+        if (ref_video_mode == "action_shot" and rec.reference_video_id)
         else None
     )
+    action_ref_shot_ids: set[str] = set()
     if rv_obj and rv_obj.sha256:
+        action_ref_shot_ids = _select_single_action_target_shot_ids(
+            shots, parsed_action_flags, shot_states_by_id, _is_no_product_shot
+        )
+    if rv_obj and rv_obj.sha256 and action_ref_shot_ids:
+        import copy as _copy
+
         prv_service.link_uploaded_video(session, project.id, rv_obj.id)
         meta = rv_obj.metadata_json or {}
         dur = float(meta.get("duration_seconds") or 5.0)
         if dur <= 0.1:
             dur = 5.0
+        clip_end = round(min(dur, 6.5), 3)
+        per_shot_overrides: dict[str, list] = {}
+        for s in shots:
+            if s.id in action_ref_shot_ids:
+                per_shot_overrides[s.id] = [
+                    MotionReferenceInput(
+                        video_id=rv_obj.id,
+                        expected_revision=int(rv_obj.revision or 1),
+                        source_sha256=rv_obj.sha256,
+                        trim_start_seconds=0.0,
+                        trim_end_seconds=clip_end,
+                        authorized_for_motion=True,
+                        authorized_for_reference=True,
+                        reference_role="action",
+                    )
+                ]
+                d_row = session.scalar(select(m.ShotDetail).where(m.ShotDetail.shot_id == s.id))
+                if d_row is not None:
+                    src_json = _copy.deepcopy(d_row.source_json or {})
+                    prod_json = _copy.deepcopy(src_json.get("production") or {})
+                    prod_json["single_action_reference"] = True
+                    d_row.source_json = {**src_json, "production": prod_json}
+            else:
+                per_shot_overrides[s.id] = []
+        session.flush()
         cur_cfg = prv_service.project_config(session, project.id)
         prv_service.save_project_config(
             session,
             project.id,
             ProjectReferenceVideoConfig(
                 expected_revision=int(cur_cfg.get("revision") or 0),
-                reference_video_defaults=[
-                    MotionReferenceInput(
-                        video_id=rv_obj.id,
-                        expected_revision=int(rv_obj.revision or 1),
-                        source_sha256=rv_obj.sha256,
-                        trim_start_seconds=0.0,
-                        trim_end_seconds=dur,
-                        authorized_for_motion=True,
-                        authorized_for_reference=True,
-                        reference_role=ref_video_mode,
-                    )
-                ],
-                shot_reference_video_overrides={},
+                reference_video_defaults=[],
+                shot_reference_video_overrides=per_shot_overrides,
             ),
         )
+    session.add(
+        m.AuditEvent(
+            object_type="feishu_queue_item",
+            object_id=item.id,
+            action="action_reference_bound",
+            details_json={
+                "reference_video_mode": ref_video_mode,
+                "action_reference_shot_ids": sorted(action_ref_shot_ids),
+            },
+        )
+    )
 
     # Bind synced product reference images to all draft shots BEFORE approving
     img_rows = [
