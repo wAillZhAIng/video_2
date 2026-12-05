@@ -904,8 +904,15 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
     session.add(script)
     session.flush()
 
+    from app.services.product_continuity import infer_sequence_product_states, select_product_images_for_shot
+
     parsed_ranges = list(parsed.get("shot_time_ranges") or [])
+    parsed_continuity = list(parsed.get("shot_continuity") or [])
+    if len(parsed_continuity) != len(parsed["shots"]):
+        parsed_continuity = infer_sequence_product_states(parsed["shots"], time_ranges=parsed_ranges)
+
     shots: list[m.StoryboardShot] = []
+    shot_states_by_id: dict[str, dict[str, Any]] = {}
     for idx_s, s_item in enumerate(parsed["shots"]):
         shot = m.StoryboardShot(project_id=project.id, **s_item)
         session.add(shot)
@@ -921,9 +928,16 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
         session.add(scene)
         session.flush()
         detail_src: dict[str, Any] = {"script_revision_id": script.id}
+        prod_meta: dict[str, Any] = {}
         tr = parsed_ranges[idx_s] if idx_s < len(parsed_ranges) else None
         if tr and len(tr) == 2 and tr[1] > tr[0]:
-            detail_src["production"] = {"source_time_range": [float(tr[0]), float(tr[1])]}
+            prod_meta["source_time_range"] = [float(tr[0]), float(tr[1])]
+        st = parsed_continuity[idx_s] if idx_s < len(parsed_continuity) else None
+        if isinstance(st, dict):
+            prod_meta["product_state"] = st
+            shot_states_by_id[shot.id] = st
+        if prod_meta:
+            detail_src["production"] = prod_meta
         session.add(m.ShotDetail(shot_id=shot.id, scene_id=scene.id, source_json=detail_src))
         shots.append(shot)
     session.flush()
@@ -959,8 +973,33 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
         )
 
     # Bind synced product reference images to all draft shots BEFORE approving
-    img_ids = [iid for iid in (rec.product_image_ids_json or []) if session.get(m.ProductImage, iid)]
+    img_rows = [
+        img for iid in (rec.product_image_ids_json or [])
+        if (img := session.get(m.ProductImage, iid)) is not None
+    ]
+    img_ids = [img.id for img in img_rows]
     if rec.product_id and img_ids and session.get(m.Product, rec.product_id):
+        img_meta_pool = [
+            {
+                "id": img.id,
+                "purpose": img.purpose or "other",
+                "notes": img.notes or "",
+                "order": img.order if img.order is not None else idx_i,
+            }
+            for idx_i, img in enumerate(img_rows[:9])
+        ]
+        shot_product_bindings = []
+        for s in shots:
+            if _is_no_product_shot(s.visual_prompt):
+                continue
+            chosen_ids = select_product_images_for_shot(
+                img_meta_pool,
+                shot_state=shot_states_by_id.get(s.id),
+                visual_prompt=s.visual_prompt or "",
+                action=s.action or "",
+                max_images=4,
+            ) or img_ids[:4]
+            shot_product_bindings.append(ExistingProjectShotProduct(shot_id=s.id, image_ids=chosen_ids))
         pl_service.bind_existing_project(
             session,
             settings,
@@ -968,11 +1007,7 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
             ExistingProjectProductBind(
                 product_id=rec.product_id,
                 image_ids=img_ids[:9],
-                shots=[
-                    ExistingProjectShotProduct(shot_id=s.id, image_ids=img_ids[:4])
-                    for s in shots
-                    if not _is_no_product_shot(s.visual_prompt)
-                ],
+                shots=shot_product_bindings,
             ),
         )
 
