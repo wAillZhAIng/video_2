@@ -29,7 +29,8 @@ _PTS_RE = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
 
 MIN_SHOT_SECONDS = 0.8
 GUARD_MARGIN_SECONDS = 0.15
-MIN_RESULT_SECONDS = 0.5
+SHORT_CLIP_ANTI_BLEED_SECONDS = 0.08
+MIN_RESULT_SECONDS = 0.35
 SCENE_THRESHOLD = 0.25
 MAX_SLICE_SECONDS = 6.5
 EXPLICIT_CUT_SNAP_SECONDS = 0.6
@@ -234,16 +235,24 @@ def _safe_clamp(
     *,
     guard_start: bool | None = None,
     guard_end: bool | None = None,
+    margin_seconds: float | None = None,
 ) -> tuple[float, float]:
     """Apply guard margin and strictly clamp within valid non-empty bounds."""
     orig_start, orig_end = start, end
     g_start = apply_guard if guard_start is None else guard_start
     g_end = apply_guard if guard_end is None else guard_end
-    if (end - start) >= 1.2:
+    span = end - start
+    if margin_seconds is not None:
+        m = max(0.0, float(margin_seconds))
+        min_span_for_guard = max(0.4, m * 2.0 + 0.15)
+    else:
+        m = GUARD_MARGIN_SECONDS
+        min_span_for_guard = 1.2
+    if span >= min_span_for_guard:
         if g_start:
-            start += GUARD_MARGIN_SECONDS
+            start += m
         if g_end:
-            end -= GUARD_MARGIN_SECONDS
+            end -= m
 
     max_end = min(bound_end, max(0.0, source_duration - 0.01))
     if max_end <= bound_start + 0.05:
@@ -462,11 +471,26 @@ def plan_monotonic_shot_slices(
                 if s_b <= s_a + 0.2:
                     s_a, s_b = raw_a, raw_b
             s_a, s_b = _clamp_slice_duration(s_a, s_b, max(1.0, durs[idx]), max_slice_seconds)
-            can_guard = (s_b - s_a) >= 1.4
+            span_s = s_b - s_a
+            if span_s >= 1.4:
+                guard_m = GUARD_MARGIN_SECONDS
+                can_guard = True
+            elif span_s >= 0.45:
+                # 2-frame anti-bleed margin on short explicit clips prevents rounded cut times
+                # (e.g. 0.80s vs actual cut at 0.833s) from leaking previous-shot frames into frame 0.
+                guard_m = SHORT_CLIP_ANTI_BLEED_SECONDS
+                can_guard = True
+            else:
+                guard_m = 0.0
+                can_guard = False
+            # Never trim start=0.0 or end=source_duration on short clips unless it's an interior cut
+            at_video_start = s_a <= trim_start + 0.02
+            at_video_end = s_b >= max_valid_end - 0.02
             new_start, new_end = _safe_clamp(
                 s_a, s_b, trim_start, trim_end, source_duration,
-                guard_start=can_guard and not prev_same,
-                guard_end=can_guard and not next_same,
+                guard_start=can_guard and not prev_same and not (span_s < 1.4 and at_video_start),
+                guard_end=can_guard and not next_same and not (span_s < 1.4 and at_video_end),
+                margin_seconds=guard_m,
             )
             results[idx] = (new_start, new_end, {
                 "strategy": "explicit_source_timecode" if is_explicit_src else "explicit_timecode_aligned",
