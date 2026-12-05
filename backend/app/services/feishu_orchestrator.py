@@ -907,6 +907,9 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
     from app.services.product_continuity import infer_sequence_product_states, select_product_images_for_shot
 
     parsed_ranges = list(parsed.get("shot_time_ranges") or [])
+    parsed_source_ranges = list(parsed.get("source_time_ranges") or [])
+    parsed_output_ranges = list(parsed.get("output_time_ranges") or [])
+    parsed_range_sources = list(parsed.get("shot_time_range_sources") or [])
     parsed_continuity = list(parsed.get("shot_continuity") or [])
     if len(parsed_continuity) != len(parsed["shots"]):
         parsed_continuity = infer_sequence_product_states(parsed["shots"], time_ranges=parsed_ranges)
@@ -929,9 +932,25 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
         session.flush()
         detail_src: dict[str, Any] = {"script_revision_id": script.id}
         prod_meta: dict[str, Any] = {}
-        tr = parsed_ranges[idx_s] if idx_s < len(parsed_ranges) else None
+        explicit_src_tr = parsed_source_ranges[idx_s] if idx_s < len(parsed_source_ranges) else None
+        out_tr = parsed_output_ranges[idx_s] if idx_s < len(parsed_output_ranges) else None
+        tr = explicit_src_tr if (explicit_src_tr and len(explicit_src_tr) == 2 and explicit_src_tr[1] > explicit_src_tr[0]) else (
+            parsed_ranges[idx_s] if idx_s < len(parsed_ranges) else None
+        )
+        tr_kind = (
+            "explicit_source"
+            if (explicit_src_tr and len(explicit_src_tr) == 2 and explicit_src_tr[1] > explicit_src_tr[0])
+            else (
+                str(parsed_range_sources[idx_s])
+                if idx_s < len(parsed_range_sources) and parsed_range_sources[idx_s]
+                else "output_header"
+            )
+        )
         if tr and len(tr) == 2 and tr[1] > tr[0]:
             prod_meta["source_time_range"] = [float(tr[0]), float(tr[1])]
+            prod_meta["source_time_range_kind"] = tr_kind
+        if out_tr and len(out_tr) == 2 and out_tr[1] > out_tr[0]:
+            prod_meta["output_time_range"] = [float(out_tr[0]), float(out_tr[1])]
         st = parsed_continuity[idx_s] if idx_s < len(parsed_continuity) else None
         if isinstance(st, dict):
             prod_meta["product_state"] = st
