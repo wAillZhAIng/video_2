@@ -683,6 +683,7 @@ def start_generation_batch(
     width: int = 576,
     height: int = 1024,
     audio_mode: str = "ambient_only",
+    reference_video_mode: str = "none",
     auto_tier_routing: bool = True,
 ) -> dict[str, Any]:
     archive_dir = r"E:\vast视频"
@@ -747,6 +748,7 @@ def start_generation_batch(
             "width": width,
             "height": height,
             "audio_mode": audio_mode if audio_mode in {"ambient_only", "mute", "auto"} else "ambient_only",
+            "reference_video_mode": reference_video_mode if reference_video_mode in {"none", "action", "combined"} else "none",
             "auto_tier_routing": bool(auto_tier_routing),
         },
         download_report_json={},
@@ -842,6 +844,9 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
     audio_mode = str(opts.get("audio_mode") or "ambient_only")
     if audio_mode not in {"ambient_only", "mute", "auto"}:
         audio_mode = "ambient_only"
+    ref_video_mode = str(opts.get("reference_video_mode") or "combined")
+    if ref_video_mode not in {"none", "action", "combined"}:
+        ref_video_mode = "none"
 
     # Offline parse resolution: deterministic fast-path or persisted verified cache (never calls cloud API in GPU loop)
     try:
@@ -889,6 +894,7 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
                 "raw_script_sha256": normalized.get("raw_script_sha256"),
                 "shot_count": len(parsed.get("shots") or []),
                 "audio_mode": audio_mode,
+                "reference_video_mode": ref_video_mode,
                 "cleaning_audit_count": len(cleaning_audit),
             },
         )
@@ -961,8 +967,15 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
         shots.append(shot)
     session.flush()
 
-    # Bind synced reference video as project default motion reference
-    rv_obj = session.get(m.ReferenceVideo, rec.reference_video_id) if rec.reference_video_id else None
+    # Bind synced reference video according to batch reference_video_mode:
+    # - "none": pure product-image mode (do NOT bind reference video; AI-designed script + <Picture 1..N> + AddGuide)
+    # - "action": bind reference video with reference_role="action" (action/motion timing only)
+    # - "combined": bind reference video with reference_role="combined" (full reference)
+    rv_obj = (
+        session.get(m.ReferenceVideo, rec.reference_video_id)
+        if (ref_video_mode != "none" and rec.reference_video_id)
+        else None
+    )
     if rv_obj and rv_obj.sha256:
         prv_service.link_uploaded_video(session, project.id, rv_obj.id)
         meta = rv_obj.metadata_json or {}
@@ -984,7 +997,7 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
                         trim_end_seconds=dur,
                         authorized_for_motion=True,
                         authorized_for_reference=True,
-                        reference_role="combined",
+                        reference_role=ref_video_mode,
                     )
                 ],
                 shot_reference_video_overrides={},

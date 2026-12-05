@@ -393,3 +393,137 @@ def test_feishu_batch_audio_mode_ambient_and_mute_strip_music_and_pause_running(
         assert cancelled["status"] == "cancelled"
         s.refresh(run)
         assert run.status == "paused"
+
+
+def test_feishu_reference_video_modes_none_action_combined(client, tmp_path: Path):
+    """Verify reference_video_mode='none' strips reference video while 'action' and 'combined' pass exact reference_role."""
+    import hashlib
+    from unittest.mock import patch
+    from app import models as m
+    from app.services import feishu_orchestrator as svc
+    from app.services import project_reference_videos as prv_service
+
+    Session = client.app.state.session_factory
+    settings = client.app.state.settings
+    sample_script = """【全局设定】
+风格：美式居家自然光产品广告。
+
+镜头1（0-4秒）
+- 场景：阳光洒在浅色木桌上。
+- 画面内容：欧美年轻女性双手展示产品。
+- 产品状态：完好
+
+镜头2（4-8秒）
+- 场景：特写桌面。
+- 画面内容：缓慢按压产品展示弹性形变。
+- 产品状态：完好 -> 形变中
+"""
+    rv_rel = "reference_videos/test_ref_mode.mp4"
+    rv_file = settings.media_root / rv_rel
+    rv_file.parent.mkdir(parents=True, exist_ok=True)
+    rv_bytes = b"fake-mp4-data-for-mode-test"
+    rv_file.write_bytes(rv_bytes)
+    rv_sha = hashlib.sha256(rv_bytes).hexdigest()
+
+    with Session() as s:
+        rv = m.ReferenceVideo(
+            name="demo_ref.mp4",
+            filename="demo_ref.mp4",
+            relative_path=rv_rel,
+            sha256=rv_sha,
+            state="active",
+            metadata_json={"duration_seconds": 12.0, "width": 576, "height": 1024},
+        )
+        s.add(rv)
+        s.flush()
+        rec = m.FeishuSyncRecord(
+            feishu_app_token="app_refmode",
+            feishu_table_id="tbl_refmode",
+            feishu_record_id="rec_refmode_1",
+            product_name="圣诞树捏捏乐",
+            task_name="纯图与模式测试",
+            reference_video_id=rv.id,
+            scripts_json=[{"index": 1, "column": "脚本1", "text": sample_script}],
+        )
+        s.add(rec)
+        s.commit()
+
+        for mode_name in ("none", "action", "combined"):
+            batch_dto = svc.start_generation_batch(
+                s,
+                selections=[{"sync_record_id": rec.id, "script_index": 1}],
+                include_already_generated=True,
+                refresh_from_feishu=False,
+                reference_video_mode=mode_name,
+            )
+            assert batch_dto["options"]["reference_video_mode"] == mode_name
+            batch_obj = s.get(m.FeishuGenerationBatch, batch_dto["id"])
+            item_obj = s.query(m.FeishuGenerationQueueItem).filter_by(batch_id=batch_obj.id).one()
+
+            from types import SimpleNamespace
+            with patch("app.services.studio_pipeline.create_pipeline", return_value=SimpleNamespace(id=f"run_{mode_name}")):
+                svc._prepare_and_start_queue_item(s, settings, batch_obj, item_obj)
+            s.flush()
+            assert item_obj.project_id
+            cfg = prv_service.project_config(s, item_obj.project_id)
+            defaults = cfg.get("reference_video_defaults") or []
+            if mode_name == "none":
+                assert defaults == [], f"Expected zero reference videos in mode=none, got {defaults}"
+            else:
+                assert len(defaults) == 1
+                assert defaults[0]["video_id"] == rv.id
+                assert defaults[0]["reference_role"] == mode_name
+
+
+def test_bridge_image_only_prompts_format_cleanly(tmp_path: Path):
+    """Verify local bridge prompts support pure product-image rows without reference video or unformatted placeholders."""
+    import importlib.util
+
+    bridge_path = Path(__file__).resolve().parents[2] / "scripts" / "feishu_local_bridge.py"
+    spec = importlib.util.spec_from_file_location("feishu_local_bridge_testmod", bridge_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    img1 = tmp_path / "ref_img_01.png"
+    img2 = tmp_path / "ref_img_02.png"
+    img1.write_bytes(b"png1")
+    img2.write_bytes(b"png2")
+
+    p_codex = mod.build_agent_prompt(
+        video_path=None,
+        image_paths=[img1, img2],
+        rea_out_dir=None,
+        output_json_path=tmp_path / "scripts_out.json",
+        product_name="圣诞树捏捏乐",
+        task_name="纯产品图测试",
+        analysis_prompt="欧美居家自然光",
+        script_count=3,
+        script_cols=["脚本1", "脚本2", "脚本3"],
+        engine="codex",
+    )
+    assert "纯产品图" in p_codex
+    assert "{script_count}" not in p_codex
+    assert "3 份脚本必须具备明显差异" in p_codex
+    assert str(img1) in p_codex
+
+    p_batch = mod.build_antigravity_batch_prompt(
+        pending_rows=[{
+            "rid": "rec_img_only",
+            "product_name": "圣诞树捏捏乐",
+            "task_name": "纯图自主设计",
+            "video_local": None,
+            "image_locals": [img1, img2],
+            "rea_out": None,
+            "scripts_out_path": tmp_path / "scripts_out.json",
+        }],
+        analysis_prompt="欧美居家自然光",
+        script_count=3,
+        script_cols=["脚本1", "脚本2", "脚本3"],
+        job_id="job_test_001",
+    )
+    assert "纯产品图" in p_batch
+    assert "无参考视频" in p_batch
+    assert "rea_out" not in p_batch or "无 `rea_out` 目录" in p_batch
+    assert "{script_count}" not in p_batch
+

@@ -41,6 +41,7 @@ class GenerateBatchRequest(BaseModel):
     width: int = Field(default=576, ge=256, le=3840)
     height: int = Field(default=1024, ge=256, le=3840)
     audio_mode: Literal["ambient_only", "mute", "auto"] = "ambient_only"
+    reference_video_mode: Literal["none", "action", "combined"] = "none"
     auto_tier_routing: bool = True
 
 
@@ -77,6 +78,7 @@ def trigger_generate(payload: GenerateBatchRequest, session: Session = Depends(g
         width=payload.width,
         height=payload.height,
         audio_mode=payload.audio_mode,
+        reference_video_mode=payload.reference_video_mode,
         auto_tier_routing=payload.auto_tier_routing,
     )
 

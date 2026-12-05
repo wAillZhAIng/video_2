@@ -40,11 +40,17 @@ const syncStatusLabels: Record<string, string> = {
   queued: '等待本机桥接认领',
   claimed: '本机桥接已认领',
   downloading: '正在拉取飞书素材至 E:\\feishu_sync',
-  analyzing: '正在运行 rea-video 拆解并生成脚本',
+  analyzing: '正在分析素材并由 AI 生成分镜脚本',
   writing_feishu: '正在回写脚本至飞书表格',
   completed: '同步完成',
   failed: '同步失败',
   cancelled: '已取消',
+};
+
+const refVideoModeLabels: Record<string, string> = {
+  none: '纯产品图生成（不传参考视频）',
+  action: '仅参考动作（action）',
+  combined: '完整复刻参考视频（combined）',
 };
 
 const batchStatusLabels: Record<string, string> = {
@@ -82,6 +88,7 @@ export function FeishuWorkbenchPanel({
   const [aspectRatio, setAspectRatio] = useState<'9:16' | '16:9'>('9:16');
   const [resolution, setResolution] = useState<'4k' | '1080p' | '720p'>('4k');
   const [audioMode, setAudioMode] = useState<'ambient_only' | 'mute' | 'auto'>('ambient_only');
+  const [referenceVideoMode, setReferenceVideoMode] = useState<'none' | 'action' | 'combined'>('none');
 
   const keyOf = (item: Row) => `${item.sync_record_id}::${item.script_index}`;
 
@@ -189,6 +196,7 @@ export function FeishuWorkbenchPanel({
           },
           ...dims,
           audio_mode: audioMode,
+          reference_video_mode: referenceVideoMode,
         }),
       });
       setNotice(`已创建批量生成队列 ${batch.id}（共 ${batch.total_items} 条视频），全部完成后将自动下载至 ${batch.archive_dir} 并按产品名归档`);
@@ -238,7 +246,7 @@ export function FeishuWorkbenchPanel({
       <div className="section-heading compact">
         <div>
           <p className="eyebrow">飞书多维表格自动化 · {mode === 'sync' ? '同步与脚本拆解' : '批量入队生成与自动归档'}</p>
-          <h2>{mode === 'sync' ? '一键同步飞书（rea-video 解析并回写脚本列）' : '一键生成视频（自动入队 & 按产品归档至 E:\\vast视频）'}</h2>
+          <h2>{mode === 'sync' ? '一键同步飞书（支持纯产品图自主分镜 / rea-video 拆解）' : '一键生成视频（自动入队 & 按产品归档至 E:\\vast视频）'}</h2>
         </div>
         <div className="toolbar">
           <div className="segmented">
@@ -295,8 +303,8 @@ export function FeishuWorkbenchPanel({
                   setEngineTouched(true);
                 }}
               >
-                <option value="antigravity">Antigravity（使用本机 rea-video 解析并生成脚本）</option>
-                <option value="codex">Codex（使用本机 rea-video 解析并生成脚本）</option>
+                <option value="antigravity">Antigravity（支持纯产品图自主分镜 / rea-video 拆解）</option>
+                <option value="codex">Codex（支持纯产品图自主分镜 / rea-video 拆解）</option>
               </select>
             </FormField>
             <FormField label="目标飞书表格与脚本数量">
@@ -368,7 +376,7 @@ export function FeishuWorkbenchPanel({
                       <td><strong>{rec.product_name}</strong><small>{rec.feishu_record_id}</small></td>
                       <td>{rec.task_name}</td>
                       <td>
-                        视频：{rec.reference_video_id ? '已入库' : '缺失'} · 参考图：{rec.product_image_ids?.length || 0} 张
+                        视频：{rec.reference_video_id ? '已入库' : '无（纯图模式）'} · 参考图：{rec.product_image_ids?.length || 0} 张
                         {rec.reference_video_local_path ? <small>{rec.reference_video_local_path}</small> : null}
                       </td>
                       <td>{(rec.scripts || []).length} 份</td>
@@ -405,6 +413,13 @@ export function FeishuWorkbenchPanel({
                 <option value="auto">按脚本原样</option>
               </select>
             </FormField>
+            <FormField label="参考视频策略">
+              <select value={referenceVideoMode} onChange={(e) => setReferenceVideoMode(e.target.value as 'none' | 'action' | 'combined')} disabled={busy}>
+                <option value="none">纯产品图生成（不传参考视频 · AI 自主分镜，推荐）</option>
+                <option value="action">仅参考动作（action · 只学动作节拍，道具按产品图）</option>
+                <option value="combined">完整复刻参考视频（combined）</option>
+              </select>
+            </FormField>
           </div>
 
           <div className="toolbar" style={{ marginBottom: 10 }}>
@@ -422,7 +437,7 @@ export function FeishuWorkbenchPanel({
           </div>
 
           {previewLoaded && !previewItems.length ? (
-            <p className="form-hint">暂无可生成的飞书脚本。请先点击左侧「一键同步飞书」拉取参考视频、参考图并生成脚本。</p>
+            <p className="form-hint">暂无可生成的飞书脚本。请先点击上方「同步飞书与脚本拆解」拉取产品参考图（参考视频可选）并自动生成脚本。</p>
           ) : null}
 
           {previewItems.length > 0 ? (
@@ -494,7 +509,7 @@ export function FeishuWorkbenchPanel({
                   </div>
                 </div>
                 <p className="form-hint">
-                  进度：{latestBatch.completed_items}/{latestBatch.total_items} 已完成 · 已自动下载归档 {latestBatch.archived_items ?? 0} 条（失败 {latestBatch.failed_items}）· 归档根目录：<code>{latestBatch.archive_dir}</code>（完成一条即按产品名称自动归档）
+                  进度：{latestBatch.completed_items}/{latestBatch.total_items} 已完成 · 已自动下载归档 {latestBatch.archived_items ?? 0} 条（失败 {latestBatch.failed_items}）· 参考策略：{refVideoModeLabels[latestBatch.options?.reference_video_mode || 'combined'] || latestBatch.options?.reference_video_mode || 'combined'} · 归档根目录：<code>{latestBatch.archive_dir}</code>（完成一条即按产品名称自动归档）
                 </p>
                 <table className="management-table">
                   <thead>
