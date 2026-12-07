@@ -366,9 +366,9 @@ def run_rea_video_decompose(video_path: Path, out_dir: Path) -> Path:
     env = build_tool_env()
     cmd = [rea_exe, "decompose", str(video_path), "-o", str(out_dir)]
     log(f"Running rea-video decompose: {' '.join(cmd)}")
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
     if proc.returncode != 0:
-        log(f"rea-video decompose stderr: {proc.stderr[-600:]}")
+        log(f"rea-video decompose stderr: {(proc.stderr or "")[-600:]}")
     return out_dir
 
 

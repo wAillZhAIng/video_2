@@ -304,3 +304,41 @@ def test_poisoned_carryover_blocked_when_predecessor_mapping_invalid():
 
     assert _resolve_carryover_source_video_id(_DummySession(), run, shot2, entry=entry2) is None
 
+
+def test_static_closing_product_shot_uses_motionless_prompt_and_strips_deformation_labels():
+    from app.services.product_continuity import (
+        build_product_definition_line,
+        is_static_product_shot,
+        strip_static_deformation_trigger_labels,
+    )
+
+    static_vp = (
+        "场景：同一美国厨房石英石岛台局部。\n"
+        "景别/机位/运镜：近景45度俯拍，微后拉定格。\n"
+        "画面内容：起始状态：半透明蓝绿色恐龙蛋安静竖立在岛台阳光下。"
+        "动作轨迹：镜头平稳微拉展现厨房咖啡杯与桌面的温暖晨光氛围，无手部入画。"
+        "接触与形变：蛋体饱满通透，地面蓝色透光倒影清晰真实。结束状态：蓝绿色恐龙蛋在晨光岛台完好收尾。"
+    )
+    assert is_static_product_shot(static_vp, static_vp, shot_state={"state_before": "intact", "state_after": "intact"}) is True
+
+    cleaned = strip_static_deformation_trigger_labels(static_vp)
+    assert "接触与形变" not in cleaned
+    assert "动作轨迹" not in cleaned
+    assert "蛋体饱满通透" in cleaned
+
+    defn = build_product_definition_line(
+        1,
+        {"product_id": "p1", "product_name": "恐龙蛋捏捏3", "purpose": "front"},
+        shot_state={"state_before": "intact", "state_after": "intact"},
+        static_shot=True,
+    )
+    assert "completely motionless" in defn
+    assert "zero self-motion" in defn
+    assert "Follow the shot for actions" not in defn
+
+    # Active hand-squeezing shot must NOT be classified as static
+    active_vp = "双手拇指缓慢按压恐龙蛋捏捏乐展示柔软形变与回弹。"
+    assert is_static_product_shot(active_vp, active_vp, shot_state={"state_before": "intact", "state_after": "deforming"}) is False
+    assert is_static_product_shot(active_vp, active_vp, shot_state={"state_before": "intact", "state_after": "intact"}) is False
+
+

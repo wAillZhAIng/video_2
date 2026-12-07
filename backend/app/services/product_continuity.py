@@ -429,12 +429,55 @@ def select_product_images_for_shot(
     return [item[3] for item in pool[:cap]]
 
 
+_NO_HAND_CLAUSE_RE = re.compile(r"(?:无手部(?:入画|接触)?|无人手(?:入画|接触)?|没有手部|no\s+hands?)", re.IGNORECASE)
+_ACTIVE_HAND_OR_INTERACTION_RE = re.compile(
+    r"(?:按压|挤压|揉捏|捏住|捏扁|捏压|掰开|拿起|取出|托着|托举|掀开|打开|轻拨|撕开|旋转|轻按|抬起|放下|摇晃|拉扯|拉伸|拉长|"
+    r"双手|右手|左手|手指|指尖|指腹|拇指|食指|手掌|掌心|单手|人手|手部|"
+    r"\bsqueez\w*|\bpress\w*|\bknead\w*|\bsquish\w*|\bstretch\w*|\bhold\w*|\bhands?\b|\bfingers?\b|\bunbox\w*)",
+    re.IGNORECASE,
+)
+_STATIC_REST_CUE_RE = re.compile(
+    r"(?:静置|静立|安静|定格|收尾|摆在|摆放|陈列|无手部|无人手|静止|稳稳立|保持静止|保持固定|竖立在|轻立在|平放在|留白|"
+    r"\bstill[- ]?life\b|\bmotionless\b|\bstatic\b|\bresting\b)",
+    re.IGNORECASE,
+)
+_STATIC_TRIGGER_LABEL_RE = re.compile(r"(?:接触与形变|动作轨迹)\s*[：:]\s*")
+
+
+def is_static_product_shot(
+    visual_prompt: str,
+    action: str = "",
+    *,
+    shot_state: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True when a product shot is a hands-off static/resting showcase (no physical manipulation)."""
+    if isinstance(shot_state, Mapping):
+        if shot_state.get("state_before") in {"deforming", "unboxing", "restoring"}:
+            return False
+        if shot_state.get("state_after") in {"deforming", "unboxing", "restoring"}:
+            return False
+    combined = f"{strip_global_context_block(visual_prompt)} {strip_global_context_block(action)}".strip()
+    if not combined:
+        return False
+    # Strip explicit "no hands" phrases before checking for hand/interaction terms.
+    sanitized = _NO_HAND_CLAUSE_RE.sub(" ", combined)
+    if _ACTIVE_HAND_OR_INTERACTION_RE.search(sanitized):
+        return False
+    return bool(_STATIC_REST_CUE_RE.search(combined))
+
+
+def strip_static_deformation_trigger_labels(text: str) -> str:
+    """Remove boilerplate `接触与形变：` / `动作轨迹：` labels on static shots so H3 doesn't animate the product."""
+    return _STATIC_TRIGGER_LABEL_RE.sub("", text or "")
+
+
 def build_product_definition_line(
     picture_index: int,
     source: Mapping[str, Any],
     *,
     shot_state: Mapping[str, Any] | None = None,
     has_frame0_anchor: bool = False,
+    static_shot: bool = False,
 ) -> str:
     """Build `<Picture i>` definition wording, decoupling identity from shape when deforming."""
     product_id = str(source.get("product_id") or "")
@@ -452,6 +495,17 @@ def build_product_definition_line(
             f"purpose {purpose}. The product is in an active or continuing deformed state ({before} -> {after}). "
             f"DO NOT restore its intact, upright, or factory-new shape; follow <Video 1>{anchor_clause} and the shot action "
             f"for its current squished/deformed silhouette, creases, and physical trajectory. "
+            f"Do not copy incidental background people or hands, add unsupported accessories, "
+            f"or transfer its appearance to another product. Declared visibility: {visible_json}"
+        )
+
+    if static_shot:
+        return (
+            f"<Picture {picture_index}> defines only product {product_id} ({product_name}), "
+            f"purpose {purpose}. Preserve its evidenced shape, proportions, colors, packaging and structural details. "
+            f"These photos are the appearance authority over conflicting generic descriptions. "
+            f"The product rests completely motionless and rigid on the surface with locked geometry — "
+            f"zero self-motion, zero sagging, zero squishing, and zero shape change. "
             f"Do not copy incidental background people or hands, add unsupported accessories, "
             f"or transfer its appearance to another product. Declared visibility: {visible_json}"
         )
