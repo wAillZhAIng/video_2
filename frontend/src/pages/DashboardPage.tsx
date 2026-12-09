@@ -191,8 +191,8 @@ export function DashboardPage() {
         </div>
         <p className="global-control-hint">
           {taskControl?.paused
-            ? `已于 ${formatDate(taskControl.paused_at || undefined)} 触发最高权限暂停：全站后台调度器与 ComfyUI GPU 推理已全部拦截，重启服务亦保持暂停，直至点击「一键启动」。`
-            : "「一键暂停」拥有最高权限，可立即中断当前 ComfyUI GPU 推理并暂停所有执行中、排队中、渲染中、同步中及异常状态任务；「一键启动」将完整恢复全部已暂停与异常任务。"}
+            ? `已于 ${formatDate(taskControl.paused_at || undefined)} 触发最高权限暂停：云端 GPU 推理与全部视频生成调度已停止（不拦截本机飞书脚本同步），重启服务亦保持暂停，直至点击「一键启动」。`
+            : "「一键暂停」拥有最高权限，可立即中断 ComfyUI GPU 推理并暂停所有执行中、排队中、渲染中及异常状态的视频生成任务（不拦截本机飞书脚本同步）；「一键启动」将恢复全部已暂停与异常任务。"}
         </p>
       </section>
 

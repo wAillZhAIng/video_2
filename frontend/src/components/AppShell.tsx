@@ -264,7 +264,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           <div className="mode-banner mode-banner-paused" role="status">
             <strong>最高权限全局暂停生效中</strong>
             <span>
-              所有后台调度器与 ComfyUI GPU 推理已停止（已暂停 {taskControl.counts?.paused ?? 0} 项任务）。点击「一键启动」即可继续全部任务。
+              云端 GPU 推理与后台视频生成已停止（已暂停 {taskControl.counts?.paused ?? 0} 项任务；本机飞书脚本同步不受拦截）。点击「一键启动」即可继续全部视频任务。
             </span>
           </div>
         ) : null}
