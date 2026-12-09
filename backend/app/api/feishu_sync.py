@@ -112,7 +112,10 @@ def bridge_token(session: Session = Depends(get_db)):
 
 
 @router.post("/bridge/claim-sync")
-def bridge_claim_sync(session: Session = Depends(get_db)):
+def bridge_claim_sync(request: Request, session: Session = Depends(get_db)):
+    from app.services.global_task_control import is_globally_paused
+    if is_globally_paused(request.app.state.settings):
+        return {"claimed": None}
     claimed = svc.claim_next_sync_job(session)
     return {"claimed": claimed}
 

@@ -401,7 +401,7 @@ def update_sync_progress(session: Session, job_id: str, payload: dict[str, Any])
     job = session.get(FeishuSyncJob, job_id)
     if not job:
         raise AppError(404, "feishu_sync_job_missing", "飞书同步任务不存在")
-    if job.status == "cancelled":
+    if job.status in ("cancelled", "paused"):
         return sync_job_dto(job)
     if payload.get("status"):
         job.status = str(payload["status"])
@@ -1395,8 +1395,12 @@ def advance_feishu_queue_once(session: Session, settings) -> bool:
 
 
 async def feishu_queue_worker(settings, session_factory) -> None:
+    from app.services.global_task_control import is_globally_paused
     while True:
         try:
+            if is_globally_paused(settings):
+                await asyncio.sleep(2)
+                continue
             def _tick():
                 with session_factory() as session:
                     return advance_feishu_queue_once(session, settings)

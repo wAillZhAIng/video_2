@@ -45,6 +45,7 @@ const syncStatusLabels: Record<string, string> = {
   writing_feishu: '正在回写脚本至飞书表格',
   completed: '同步完成',
   failed: '同步失败',
+  paused: '已暂停（最高权限）',
   cancelled: '已取消',
 };
 
@@ -61,6 +62,7 @@ const batchStatusLabels: Record<string, string> = {
   downloading: '正在自动下载至 E:\\vast视频 并按产品归档',
   archived: '已全部下载并按产品文件夹归档',
   failed: '批次存在失败',
+  paused: '已暂停（最高权限）',
   cancelled: '已取消',
 };
 
@@ -240,7 +242,7 @@ export function FeishuWorkbenchPanel({
   const svcCfg = status?.service;
   const bridge = status?.bridge;
   const latestJob = status?.latest_sync_job;
-  const syncActive = Boolean(latestJob && !['completed', 'failed', 'cancelled'].includes(latestJob.status));
+  const syncActive = Boolean(latestJob && !['completed', 'failed', 'cancelled', 'paused'].includes(latestJob.status));
   const latestBatch = status?.batches?.[0] || null;
 
   return (
