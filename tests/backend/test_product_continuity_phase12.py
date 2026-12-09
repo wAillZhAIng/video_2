@@ -309,7 +309,7 @@ def test_static_closing_product_shot_uses_motionless_prompt_and_strips_deformati
     from app.services.product_continuity import (
         build_product_definition_line,
         is_static_product_shot,
-        strip_static_deformation_trigger_labels,
+        sanitize_non_deforming_shot_text,
     )
 
     static_vp = (
@@ -321,7 +321,7 @@ def test_static_closing_product_shot_uses_motionless_prompt_and_strips_deformati
     )
     assert is_static_product_shot(static_vp, static_vp, shot_state={"state_before": "intact", "state_after": "intact"}) is True
 
-    cleaned = strip_static_deformation_trigger_labels(static_vp)
+    cleaned = sanitize_non_deforming_shot_text(static_vp)
     assert "接触与形变" not in cleaned
     assert "动作轨迹" not in cleaned
     assert "蛋体饱满通透" in cleaned
