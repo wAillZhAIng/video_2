@@ -73,9 +73,10 @@ def generate_preview(payload: GeneratePreviewRequest, session: Session = Depends
 
 
 @router.post("/generate", status_code=201)
-def trigger_generate(payload: GenerateBatchRequest, session: Session = Depends(get_db)):
+def trigger_generate(payload: GenerateBatchRequest, request: Request, session: Session = Depends(get_db)):
+    from app.services.global_task_control import release_global_pause_gate_only
     sels = [s.model_dump() for s in payload.selections] if payload.selections else None
-    return svc.start_generation_batch(
+    batch = svc.start_generation_batch(
         session,
         selections=sels,
         include_already_generated=payload.include_already_generated,
@@ -87,6 +88,9 @@ def trigger_generate(payload: GenerateBatchRequest, session: Session = Depends(g
         reference_video_mode=payload.reference_video_mode,
         auto_tier_routing=payload.auto_tier_routing,
     )
+    # Explicitly enqueueing new tasks lifts the global worker gate without resuming previously paused batches.
+    release_global_pause_gate_only(request.app.state.settings, reason="feishu_batch_enqueued")
+    return batch
 
 
 @router.post("/batches/{batch_id}/cancel")
