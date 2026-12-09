@@ -333,8 +333,10 @@ def test_static_closing_product_shot_uses_motionless_prompt_and_strips_deformati
         static_shot=True,
     )
     assert "completely motionless" in defn
-    assert "zero self-motion" in defn
+    assert "solid, rigid" in defn
     assert "Follow the shot for actions" not in defn
+    for forbidden in ("捏捏", "squish", "sagging", "wobbling", "deformation"):
+        assert forbidden not in defn.lower()
 
     # Active hand-squeezing shot must NOT be classified as static
     active_vp = "双手拇指缓慢按压恐龙蛋捏捏乐展示柔软形变与回弹。"

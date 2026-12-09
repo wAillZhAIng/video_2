@@ -197,9 +197,12 @@ def generation_inputs(session, shot, settings, *, allow_no_visual_references=Fal
     from app.services.product_continuity import (
         build_product_definition_line,
         infer_shot_product_state,
+        is_intact_non_deforming_shot,
         is_static_product_shot,
+        normalize_continuity_group,
+        sanitize_context_for_rigid_shot,
+        sanitize_non_deforming_shot_text,
         should_decouple_product_shape,
-        strip_static_deformation_trigger_labels,
     )
     raw_product_state = production.get('product_state')
     shot_product_state = (
@@ -207,11 +210,24 @@ def generation_inputs(session, shot, settings, *, allow_no_visual_references=Fal
         if isinstance(raw_product_state, dict)
         else infer_shot_product_state(shot.visual_prompt or '', shot.action or '', shot.scene_title or '')
     )
+    if 'continuity_group' in shot_product_state:
+        shot_product_state['continuity_group'] = normalize_continuity_group(shot_product_state.get('continuity_group'))
     decouple_shape = should_decouple_product_shape(shot_product_state)
+    has_single_action_ref = bool(
+        production.get('action_reference_enabled') or production.get('single_action_reference')
+    )
     static_product_shot = bool(
         product_only
         and not decouple_shape
+        and not has_single_action_ref
         and is_static_product_shot(shot.visual_prompt or '', shot.action or '', shot_state=shot_product_state)
+    )
+    intact_non_deforming_shot = bool(
+        product_only
+        and not decouple_shape
+        and not has_single_action_ref
+        and not static_product_shot
+        and is_intact_non_deforming_shot(shot.visual_prompt or '', shot.action or '', shot_state=shot_product_state)
     )
     for source in product_references:
         reference={**source,'asset_id':source['id'],'asset_type':'product_image','role':'product','picture_index':len(references)+1}
@@ -222,6 +238,7 @@ def generation_inputs(session, shot, settings, *, allow_no_visual_references=Fal
                 source,
                 shot_state=shot_product_state,
                 static_shot=static_product_shot,
+                intact_non_deforming=intact_non_deforming_shot,
             )
         )
         if decouple_shape:
@@ -232,15 +249,23 @@ def generation_inputs(session, shot, settings, *, allow_no_visual_references=Fal
             retention.append(f'<Picture {len(references)}> ([Shot 1] product): preserve the supplied product appearance; exact printed text, trademarks and logo reproduction require visual review or a post-production overlay.')
     if product_references:
         bundle['product_state']=shot_product_state
+        bundle['static_product_shot']=static_product_shot
+        bundle['intact_non_deforming_shot']=bool(static_product_shot or intact_non_deforming_shot)
         bundle['products']=shot_product_snapshot(session,shot)
         bundle['product_appearance_review']={'status':'needs_review','exact_logo_text_verified':False,
             'limitations':['产品参考图已进入实际输入；外观连续性、包装文字与Logo复现仍需人工审核，必要时后期叠加。']}
     if product_only and static_product_shot:
-        shot_description = 'A still-life product showcase shot where the product rests completely motionless on the surface with no hands or external touch.'
-        photography_direction = 'still-life product photography, steady natural lighting, and locked rigid product geometry with zero self-motion, zero sagging, zero wobbling, and zero deformation; only subtle smooth camera drift or steady ambient light.'
+        shot_description = 'A still-life product showcase shot where the solid collectible product rests completely motionless on the surface with no hands in frame.'
+        photography_direction = 'still-life product photography, steady natural lighting, solid rigid product geometry with locked silhouette and crisp edges, and only subtle smooth camera drift or steady ambient light.'
         production_heading = 'Product presentation and sound directions:'
         composition_direction = 'Preserve the supplied product identity resting completely still on the surface. '
-        retention_direction = 'each product retains its own supplied appearance without moving or deforming.'
+        retention_direction = 'each product retains its exact supplied solid appearance and fixed silhouette.'
+    elif product_only and intact_non_deforming_shot:
+        shot_description = 'A product showcase shot where the solid collectible product maintains its firm, rigid silhouette while following the written placement or gentle handling.'
+        photography_direction = 'product photography, crisp practical lighting, and solid firm product geometry with constant proportions and silhouette throughout.'
+        production_heading = 'Product presentation and sound directions:'
+        composition_direction = 'Preserve the supplied product identity with a firm, solid silhouette and follow the written scene for people, hands and placement. '
+        retention_direction = 'each product retains its exact supplied solid appearance and constant proportions.'
     elif product_only:
         shot_description = 'A product presentation shot following the written scene, including its specified people, hands and physical interactions.'
         photography_direction = 'product photography, practical lighting and physically grounded product movement.'
@@ -302,13 +327,15 @@ def generation_inputs(session, shot, settings, *, allow_no_visual_references=Fal
         imported=session.get(WordImport,script.parsed_json['word_import_id'])
         project_context=imported.preview_json.get('project',{}) if imported else {}
     bundle['project_context']=project_context
-    visual_text = strip_static_deformation_trigger_labels(shot.visual_prompt or '') if static_product_shot else (shot.visual_prompt or '')
-    action_text = strip_static_deformation_trigger_labels(shot.action or '') if static_product_shot else (shot.action or '')
+    non_deforming_rigid = bool(static_product_shot or intact_non_deforming_shot)
+    prompt_project_context = sanitize_context_for_rigid_shot(project_context) if non_deforming_rigid else project_context
+    visual_text = sanitize_non_deforming_shot_text(shot.visual_prompt or '') if non_deforming_rigid else (shot.visual_prompt or '')
+    action_text = sanitize_non_deforming_shot_text(shot.action or '') if non_deforming_rigid else (shot.action or '')
     prompt='\n'.join(['subject_definitions:',*definitions,'summary:',
         '[reference generation] '+shot_description,
         'retention_analysis:',*retention,'detailed_description:',
         'The target video uses believable live-action '+photography_direction,
-        'Reviewed screenplay style, synopsis and continuity constraints: '+json.dumps(project_context,ensure_ascii=False),
+        'Reviewed screenplay style, synopsis and continuity constraints: '+json.dumps(prompt_project_context,ensure_ascii=False),
         '[Shot 1] '+visual_text, 'Shot-level action: '+action_text, 'Environment: '+json.dumps(environment,ensure_ascii=False),
         'Camera: '+shot.camera_move+' '+json.dumps(photography,ensure_ascii=False),
         production_heading,*performances,*dialogue,
