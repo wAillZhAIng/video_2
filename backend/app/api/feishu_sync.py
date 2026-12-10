@@ -183,13 +183,23 @@ def bridge_claim_download(session: Session = Depends(get_db)):
 
 @router.get("/bridge/download/{item_id}")
 def bridge_download_item(item_id: str, request: Request, session: Session = Depends(get_db)):
+    import hashlib
     item = session.get(FeishuGenerationQueueItem, item_id)
     if not item or not item.output_relative_path:
         raise AppError(404, "feishu_output_missing", "找不到该任务对应的成片文件")
     path = safe_file(request.app.state.settings.media_root, item.output_relative_path)
     if not path.is_file():
         raise AppError(404, "feishu_output_file_missing", "磁盘上未找到对应成片文件")
-    return FileResponse(path, media_type="video/mp4", filename=path.name)
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1048576), b""):
+            h.update(chunk)
+    return FileResponse(
+        path,
+        media_type="video/mp4",
+        filename=path.name,
+        headers={"X-Content-SHA256": h.hexdigest()},
+    )
 
 
 @router.post("/bridge/download/{batch_id}/complete")

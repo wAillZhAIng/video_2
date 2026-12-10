@@ -1072,7 +1072,20 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
         dur = float(meta.get("duration_seconds") or 5.0)
         if dur <= 0.1:
             dur = 5.0
-        clip_end = round(min(dur, 6.5), 3)
+        from app.core.paths import safe_media_path as _safe_media_path
+        from app.services.reference_video_slicer import select_best_single_action_window
+        rv_abs_path = None
+        if rv_obj.relative_path:
+            try:
+                rv_abs_path = _safe_media_path(settings.media_root, rv_obj.relative_path, must_exist=True)
+            except Exception:
+                rv_abs_path = None
+        clip_start, clip_end = select_best_single_action_window(
+            rv_abs_path,
+            dur,
+            sha256=str(rv_obj.sha256 or ""),
+            max_clip_seconds=5.5,
+        )
         per_shot_overrides: dict[str, list] = {}
         for s in shots:
             if s.id in action_ref_shot_ids:
@@ -1081,7 +1094,7 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
                         video_id=rv_obj.id,
                         expected_revision=int(rv_obj.revision or 1),
                         source_sha256=rv_obj.sha256,
-                        trim_start_seconds=0.0,
+                        trim_start_seconds=clip_start,
                         trim_end_seconds=clip_end,
                         authorized_for_motion=True,
                         authorized_for_reference=True,
@@ -1126,15 +1139,24 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
     ]
     img_ids = [img.id for img in img_rows]
     if rec.product_id and img_ids and session.get(m.Product, rec.product_id):
-        img_meta_pool = [
-            {
+        from app.core.paths import safe_media_path as _safe_media_path
+        img_meta_pool = []
+        for idx_i, img in enumerate(img_rows[:9]):
+            thumb_abs = None
+            if img.thumbnail_relative_path:
+                try:
+                    tp = _safe_media_path(settings.media_root, img.thumbnail_relative_path)
+                    if tp.is_file():
+                        thumb_abs = str(tp)
+                except Exception:
+                    thumb_abs = None
+            img_meta_pool.append({
                 "id": img.id,
                 "purpose": img.purpose or "other",
                 "notes": img.notes or "",
                 "order": img.order if img.order is not None else idx_i,
-            }
-            for idx_i, img in enumerate(img_rows[:9])
-        ]
+                **({"thumbnail_path": thumb_abs} if thumb_abs else {}),
+            })
         shot_product_bindings = []
         for s in shots:
             if _is_no_product_shot(s.visual_prompt):

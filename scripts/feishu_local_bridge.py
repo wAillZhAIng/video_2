@@ -1608,7 +1608,60 @@ def process_sync_job(claimed: dict[str, Any]) -> None:
         stop_sync_hb.set()
 
 
+def _file_sha256_hex(path: Path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1048576), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _verify_mp4_integrity(path: Path) -> tuple[bool, str]:
+    """Verify downloaded MP4 container & tail frame decodability so corrupt streams never archive."""
+    if not path.is_file() or path.stat().st_size < 4096:
+        return False, "file missing or < 4KB"
+    ffprobe_bin = shutil.which("ffprobe")
+    if ffprobe_bin:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe_bin, "-v", "error",
+                    "-select_streams", "v:0",
+                    "-show_entries", "stream=codec_name,width,height",
+                    "-show_entries", "format=duration",
+                    "-of", "json",
+                    str(path),
+                ],
+                capture_output=True, text=True, timeout=20,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if proc.returncode != 0:
+                return False, f"ffprobe error: {(proc.stderr or '').strip()[:160]}"
+            info = json.loads(proc.stdout or "{}")
+            dur = float((info.get("format") or {}).get("duration") or 0.0)
+            if not (info.get("streams")) or dur <= 0.2:
+                return False, "missing video stream or zero duration"
+        except Exception as exc:
+            return False, f"ffprobe exception: {exc}"
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin:
+        try:
+            # Fast tail-window decode check catches truncated/corrupted NAL units near end of file
+            proc = subprocess.run(
+                [ffmpeg_bin, "-nostdin", "-v", "error", "-sseof", "-4", "-i", str(path), "-f", "null", "-"],
+                capture_output=True, text=True, timeout=25,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if proc.returncode != 0 or "Invalid NAL unit size" in (proc.stderr or ""):
+                return False, f"tail decode corrupt: {(proc.stderr or '').strip()[:160]}"
+        except Exception:
+            pass
+    return True, "ok"
+
+
 def process_download_batch(manifest: dict[str, Any]) -> None:
+    import hashlib
     batch_id = manifest["batch_id"]
     archive_root = Path(manifest.get("archive_dir") or str(ARCHIVE_DIR_DEFAULT))
     archive_root.mkdir(parents=True, exist_ok=True)
@@ -1633,6 +1686,7 @@ def process_download_batch(manifest: dict[str, Any]) -> None:
             tmp_download = target_dir / f".downloading_{item_id}_{filename}"
 
             downloaded_ok = False
+            actual_sha = ""
             last_err = ""
             for attempt in range(1, 4):
                 try:
@@ -1646,14 +1700,31 @@ def process_download_batch(manifest: dict[str, Any]) -> None:
                                 time.sleep(2 * attempt)
                                 continue
                             expected_len = int(resp.headers.get("content-length") or 0)
+                            expected_sha = str(
+                                resp.headers.get("x-content-sha256") or item.get("sha256") or ""
+                            ).strip().lower()
                             written = 0
+                            hasher = hashlib.sha256()
                             with tmp_download.open("wb") as fh:
                                 for chunk in resp.iter_bytes(262144):
                                     if chunk:
                                         fh.write(chunk)
+                                        hasher.update(chunk)
                                         written += len(chunk)
-                            if written <= 0 or (expected_len > 0 and written < expected_len):
+                            if written <= 0 or (expected_len > 0 and written != expected_len):
                                 last_err = f"incomplete download ({written}/{expected_len} bytes)"
+                                tmp_download.unlink(missing_ok=True)
+                                time.sleep(2 * attempt)
+                                continue
+                            actual_sha = hasher.hexdigest().lower()
+                            if expected_sha and actual_sha != expected_sha:
+                                last_err = f"sha256 mismatch ({actual_sha[:12]} != {expected_sha[:12]})"
+                                tmp_download.unlink(missing_ok=True)
+                                time.sleep(2 * attempt)
+                                continue
+                            valid_mp4, reason = _verify_mp4_integrity(tmp_download)
+                            if not valid_mp4:
+                                last_err = f"corrupt mp4 ({reason})"
                                 tmp_download.unlink(missing_ok=True)
                                 time.sleep(2 * attempt)
                                 continue
@@ -1673,8 +1744,13 @@ def process_download_batch(manifest: dict[str, Any]) -> None:
             # Move atomically into E:\vast视频\<产品名称>\<filename>
             target_path = target_dir / filename
             if target_path.exists():
-                if target_path.stat().st_size == tmp_download.stat().st_size:
+                existing_sha = _file_sha256_hex(target_path).lower()
+                existing_valid, _ = _verify_mp4_integrity(target_path)
+                if actual_sha and existing_sha == actual_sha and existing_valid:
                     tmp_download.unlink(missing_ok=True)
+                elif not existing_valid:
+                    # Existing file on disk was corrupted; replace atomically in-place
+                    os.replace(str(tmp_download), str(target_path))
                 else:
                     stem = target_path.stem
                     suffix = target_path.suffix
