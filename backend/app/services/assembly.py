@@ -253,14 +253,19 @@ def command_for(settings, snapshot, destination, music_assets=()):
         timing = clip.get('full_stream_timing')
         same_size = clip['source'].get('width') == output['width'] and clip['source'].get('height') == output['height']
         scale_pad = 'setsar=1' if same_size else f'scale={output["width"]}:{output["height"]}:force_original_aspect_ratio=decrease:flags=lanczos,pad={output["width"]}:{output["height"]}:(ow-iw)/2:(oh-ih)/2,setsar=1'
+        mono_lock = (
+            ',hue=s=0'
+            if ((snapshot.get('qihao75_visual_grade') or {}).get('profile') or {}).get('pure_grayscale')
+            else ''
+        )
         if timing:
             head = timing['video_offset']
             full_length = timing['duration']
             # A transition preview is a segment of the already padded full
             # timeline, so retain offsets before selecting that segment.
-            filters.append(f'[{index}:v:0]setpts=PTS-STARTPTS,tpad=start_mode=clone:start_duration={head:.8f}:stop_mode=clone:stop_duration={full_length:.8f},{scale_pad},fps={fps},trim=start={start:.8f}:duration={length:.8f},setpts=PTS-STARTPTS,format=yuv420p,settb=AVTB[v{index}]')
+            filters.append(f'[{index}:v:0]setpts=PTS-STARTPTS,tpad=start_mode=clone:start_duration={head:.8f}:stop_mode=clone:stop_duration={full_length:.8f},{scale_pad},fps={fps},trim=start={start:.8f}:duration={length:.8f},setpts=PTS-STARTPTS,format=yuv420p{mono_lock},settb=AVTB[v{index}]')
         else:
-            filters.append(f'[{index}:v:0]trim=start={start:.8f}:duration={length:.8f},setpts=PTS-STARTPTS,{scale_pad},fps={fps},format=yuv420p,settb=AVTB[v{index}]')
+            filters.append(f'[{index}:v:0]trim=start={start:.8f}:duration={length:.8f},setpts=PTS-STARTPTS,{scale_pad},fps={fps},format=yuv420p{mono_lock},settb=AVTB[v{index}]')
         if output['audio_policy'] != 'mute':
             if clip['source']['has_audio']:
                 if timing:

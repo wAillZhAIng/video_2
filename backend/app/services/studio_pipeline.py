@@ -1299,6 +1299,9 @@ def _queue_automatic_render(session, settings, run, nodes, *, retry=False):
             **qihao_cfg,
             'music_service_snapshot': _freeze_music_service(session, run.project_id),
         }
+    qihao_vis_cfg = ((latest_script_rev.parsed_json if latest_script_rev else None) or {}).get('qihao75_visual_grade')
+    if isinstance(qihao_vis_cfg, dict) and qihao_vis_cfg.get('enabled'):
+        snapshot['qihao75_visual_grade'] = copy.deepcopy(qihao_vis_cfg)
     if _explicit_route(route):snapshot['task_route_snapshot']=copy.deepcopy(route)
     render=m.AssemblyRender(assembly_id=assembly.id,version=1,kind='render',snapshot_json=snapshot)
     session.add(render);session.flush()

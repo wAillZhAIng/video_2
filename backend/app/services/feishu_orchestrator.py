@@ -988,6 +988,34 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
             "product_name": rec.product_name,
             "reference_video_id": rec.reference_video_id,
         }
+        from app.core.paths import safe_media_path as _safe_media_path
+        from app.services.qihao_color_grade import (
+            analyze_reference_color_profile,
+            sanitize_qihao_transition_spoilers,
+        )
+        ref_color_profile: dict[str, Any] = {}
+        if rec.reference_video_id:
+            rv_grade = session.get(m.ReferenceVideo, rec.reference_video_id)
+            if rv_grade and rv_grade.relative_path:
+                try:
+                    rv_grade_abs = _safe_media_path(settings.media_root, rv_grade.relative_path, must_exist=True)
+                    ref_color_profile = analyze_reference_color_profile(rv_grade_abs)
+                except Exception as exc:
+                    logger.warning("Reference color profile analysis skipped for %s: %s", rec.id, exc)
+        parsed["qihao75_visual_grade"] = {
+            "enabled": True,
+            "sync_record_id": rec.id,
+            "feishu_record_id": rec.feishu_record_id,
+            "feishu_table_id": rec.feishu_table_id,
+            "product_name": rec.product_name,
+            "reference_video_id": rec.reference_video_id,
+            "profile": ref_color_profile,
+        }
+        for s_dict in parsed.get("shots") or []:
+            if isinstance(s_dict.get("visual_prompt"), str):
+                s_dict["visual_prompt"] = sanitize_qihao_transition_spoilers(s_dict["visual_prompt"])
+            if isinstance(s_dict.get("action"), str):
+                s_dict["action"] = sanitize_qihao_transition_spoilers(s_dict["action"])
     parsed["normalized_snapshot"] = {
         "parse_mode": normalized.get("parse_mode"),
         "cache_key": normalized.get("cache_key"),
@@ -1091,7 +1119,12 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
             shot_states_by_id[shot.id] = st
         if prod_meta:
             detail_src["production"] = prod_meta
-        session.add(m.ShotDetail(shot_id=shot.id, scene_id=scene.id, source_json=detail_src))
+        photo_meta = (
+            {"transition": {"type": "dissolve", "duration": 0.167}}
+            if scoped_qihao75 and idx_s < len(parsed["shots"]) - 1
+            else {}
+        )
+        session.add(m.ShotDetail(shot_id=shot.id, scene_id=scene.id, photography_json=photo_meta, source_json=detail_src))
         shots.append(shot)
     session.flush()
 
@@ -1518,7 +1551,7 @@ def claim_next_download_batch(session: Session) -> dict[str, Any] | None:
     candidate_batches = list(
         session.scalars(
             select(FeishuGenerationBatch)
-            .where(FeishuGenerationBatch.status.in_(["running", "ready_for_download", "queued", "downloading", "archived", "cancelled"]))
+            .where(FeishuGenerationBatch.status.in_(["running", "ready_for_download", "queued", "downloading", "archived"]))
             .order_by(FeishuGenerationBatch.created_at.asc())
         )
     )
@@ -1625,6 +1658,10 @@ def complete_download_batch(session: Session, batch_id: str, payload: dict[str, 
         "archived_count": archived_total,
         "archived_paths": merged_paths,
     }
+
+    if batch.status == "cancelled":
+        session.commit()
+        return batch_dto(session, batch)
 
     if has_active_generation:
         # Batch is still generating remaining items — keep it running!

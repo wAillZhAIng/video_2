@@ -238,6 +238,7 @@ async def poll_job(settings, session_factory, job_id):
             raw_decoded=bool(raw_checks and any(c['check_type']=='media_decode' and c['status']=='passed' for c in raw_checks))
             static_lock_receipt=None
             audio_bgm_guard_receipt=None
+            qihao_color_grade_receipt=None
             if is_cloud_video and not raw_decoded:
                 mixing=None;checks=raw_checks
             else:
@@ -330,6 +331,40 @@ async def poll_job(settings, session_factory, job_id):
                                 json.dumps(audio_bgm_guard_receipt, ensure_ascii=False, indent=2),
                                 encoding='utf-8',
                             )
+                    qihao_grade_cfg = script_parsed.get('qihao75_visual_grade') if isinstance(script_parsed, dict) else None
+                    if isinstance(qihao_grade_cfg, dict) and qihao_grade_cfg.get('enabled'):
+                        from app.models import ReferenceVideo
+                        from app.services.qihao_color_grade import align_shot_video_to_reference_grade
+                        ref_vid_id = str(qihao_grade_cfg.get('reference_video_id') or '')
+                        rv_row = session.get(ReferenceVideo, ref_vid_id) if ref_vid_id else None
+                        if rv_row and rv_row.relative_path:
+                            ref_vid_abs = safe_media_path(settings.media_root, rv_row.relative_path)
+                            src_tr = (
+                                ((snap_j.get('detail') or {}).get('source_json') or {})
+                                .get('production', {})
+                                .get('source_time_range')
+                            )
+                            global_prof = qihao_grade_cfg.get('profile') or {}
+                            if not global_prof and ref_vid_abs.is_file():
+                                from app.services.qihao_color_grade import analyze_reference_color_profile
+                                global_prof = await asyncio.to_thread(analyze_reference_color_profile, ref_vid_abs)
+                            if global_prof and ref_vid_abs.is_file():
+                                qihao_color_grade_receipt = await asyncio.to_thread(
+                                    align_shot_video_to_reference_grade,
+                                    dest,
+                                    ref_video_path=ref_vid_abs,
+                                    global_ref_profile=global_prof,
+                                    source_time_range=src_tr,
+                                    ffmpeg_path=settings.ffmpeg_path,
+                                    ffprobe_path=settings.ffprobe_path,
+                                    work_dir=logdir,
+                                )
+                                if qihao_color_grade_receipt:
+                                    data = dest.read_bytes()
+                                    (logdir / 'qihao_color_grade.json').write_text(
+                                        json.dumps(qihao_color_grade_receipt, ensure_ascii=False, indent=2),
+                                        encoding='utf-8',
+                                    )
                 checks = await asyncio.to_thread(inspect_media, dest, settings)
             from app.services.cinematic_quality import inspect_generated
             checks.extend(inspect_generated(job,checks))
@@ -381,6 +416,7 @@ async def poll_job(settings, session_factory, job_id):
                                  'actual_workflow_sha256':job.parameters_json.get('actual_workflow_sha256'),
                                  **({'static_shot_lock': static_lock_receipt} if static_lock_receipt else {}),
                                  **({'audio_bgm_guard': audio_bgm_guard_receipt} if audio_bgm_guard_receipt else {}),
+                                 **({'qihao_color_grade': qihao_color_grade_receipt} if qihao_color_grade_receipt else {}),
                                  **({'workflow_receipt': _direct_h3_workflow_receipt(job, result)} if job.provider == 'comfyui_h3' else {})}
             if snapshot:
                 service=session.get(AIService,snapshot['service_id'])

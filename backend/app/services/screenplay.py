@@ -349,6 +349,16 @@ def generation_inputs(session, shot, settings, *, allow_no_visual_references=Fal
         imported=session.get(WordImport,script.parsed_json['word_import_id'])
         project_context=imported.preview_json.get('project',{}) if imported else {}
     bundle['project_context']=project_context
+    qihao_grade_cfg = (script.parsed_json or {}).get('qihao75_visual_grade') if script and isinstance(script.parsed_json, dict) else None
+    qihao_grade_directive = ''
+    if isinstance(qihao_grade_cfg, dict) and qihao_grade_cfg.get('enabled'):
+        qihao_prof = qihao_grade_cfg.get('profile') or {}
+        qihao_grade_directive = str(qihao_prof.get('prompt_directive') or '').strip()
+        if qihao_prof.get('is_monochrome'):
+            photography_direction = (
+                'monochrome black-and-white cinema photography with zero color saturation, '
+                'authentic grayscale tonal contrast matching <Video 1>, and physically grounded movement.'
+            )
     non_deforming_rigid = bool(static_product_shot or intact_non_deforming_shot)
     prompt_project_context = sanitize_context_for_rigid_shot(project_context) if non_deforming_rigid else project_context
     visual_text = sanitize_non_deforming_shot_text(shot.visual_prompt or '') if non_deforming_rigid else (shot.visual_prompt or '')
@@ -356,7 +366,7 @@ def generation_inputs(session, shot, settings, *, allow_no_visual_references=Fal
     prompt='\n'.join(['subject_definitions:',*definitions,'summary:',
         '[reference generation] '+shot_description,
         'retention_analysis:',*retention,'detailed_description:',
-        'The target video uses believable live-action '+photography_direction,
+        'The target video uses believable live-action '+photography_direction + ((' ' + qihao_grade_directive) if qihao_grade_directive else ''),
         'Reviewed screenplay style, synopsis and continuity constraints: '+json.dumps(prompt_project_context,ensure_ascii=False),
         '[Shot 1] '+visual_text, 'Shot-level action: '+action_text, 'Environment: '+json.dumps(environment,ensure_ascii=False),
         'Camera: '+shot.camera_move+' '+json.dumps(photography,ensure_ascii=False),

@@ -1365,6 +1365,9 @@ def video2_post(
 def post_progress(job_id: str, **kwargs: Any) -> dict[str, Any]:
     try:
         res = video2_post(f"/api/feishu/bridge/sync/{job_id}/progress", json_body=kwargs, timeout=15.0, retries=3)
+        if hasattr(res, "json"):
+            parsed = res.json()
+            return parsed if isinstance(parsed, dict) else {}
         return res if isinstance(res, dict) else {}
     except Exception as exc:
         log(f"Progress update warning: {exc}")

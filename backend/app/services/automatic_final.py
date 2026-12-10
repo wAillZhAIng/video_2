@@ -49,12 +49,31 @@ def export_target(script, shots, transition_values=None, *, audio_policy=None):
     if ratio not in {'16:9', '9:16', '1:1'}:
         ratio = shots[0].aspect_ratio
     transitions=[_transition(value) for value in (transition_values or [])]
+    parsed_script = (script.parsed_json or {}) if script else {}
+    qihao_natural_trans = bool((parsed_script.get('qihao75_visual_grade') or {}).get('enabled'))
     return {'aspect_ratio': ratio, 'resolution': resolution[1].lower() if resolution else None,
             'fps': fps, 'subtitles': False, 'source': 'screenplay' if specifications else 'source_clips',
             'shot_durations': {shot.id: shot.duration_seconds for shot in shots},
             'duration_policy': 'use_storyboard_duration', 'unspecified_transition': 'cut',
             'transitions':transitions,
+            **({'qihao75_natural_transitions': True} if qihao_natural_trans else {}),
             **({'audio_policy': audio_policy} if audio_policy in {'preserve', 'fade', 'mute'} else {})}
+
+
+def _entry_has_native_speech(entry):
+    if not isinstance(entry, dict):
+        return bool(entry)
+    inp = entry.get('inputs') or {}
+    if inp.get('audio_policy') != 'native':
+        return False
+    snap = inp.get('screenplay_snapshot') or {}
+    if any(str((d or {}).get('text') or '').strip() for d in (snap.get('dialogues') or [])):
+        return True
+    return any(
+        (ev or {}).get('kind') in {'voice', 'dialogue', 'speech'}
+        and str((ev or {}).get('description') or '').strip()
+        for ev in (snap.get('audio_events') or [])
+    )
 
 
 def preserve_native_speech(target, native_speech_shot_ids=()):
@@ -66,7 +85,10 @@ def preserve_native_speech(target, native_speech_shot_ids=()):
     """
     result=deepcopy(target)
     preserved=[]
-    allowed=set(native_speech_shot_ids or ())
+    if isinstance(native_speech_shot_ids, dict):
+        allowed = {sid for sid, meta in native_speech_shot_ids.items() if _entry_has_native_speech(meta)}
+    else:
+        allowed = set(native_speech_shot_ids or ())
     for shot_id in target.get('shot_durations',{}):
         if shot_id in allowed:preserved.append(shot_id)
     if preserved:
@@ -114,6 +136,12 @@ def timeline_parameters(target, videos, probes):
                     transitions[index-1]=_transition(None)
             elif end+overlap<=source['duration']+.001 and (not overlap or 2/fps<=overlap<min(end,next_length)-1/fps):
                 end+=overlap
+            elif target.get('qihao75_natural_transitions') and overlap >= 2/fps:
+                avail_end = math.floor(source['duration'] * fps + 0.01) / fps
+                if 2/fps <= overlap < min(avail_end, next_length) - 2/fps:
+                    end = avail_end
+                else:
+                    transitions[index-1]=_transition(None)
             else:
                 transitions[index-1]=_transition(None)
         clips.append({'video_id': video.id, 'trim_start': 0,
