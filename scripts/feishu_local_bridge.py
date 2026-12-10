@@ -76,6 +76,7 @@ def build_tool_env() -> dict[str, str]:
     extra = [str(VENV_SCRIPTS)] + [d for d in FFMPEG_DIRS if Path(d).is_dir()]
     env["PATH"] = os.pathsep.join(extra + [env.get("PATH", "")])
     env.setdefault("PYTHONIOENCODING", "utf-8")
+    env["PYTHONUTF8"] = "1"
     return env
 
 
@@ -94,25 +95,7 @@ def find_codex_exe() -> str | None:
 
 
 
-def load_antigravity_endpoint() -> tuple[str, str]:
-    addr = os.getenv("ANTIGRAVITY_LS_ADDRESS", "").strip()
-    csrf = os.getenv("ANTIGRAVITY_CSRF_TOKEN", "").strip()
-    if addr and csrf:
-        return addr, csrf
-    if ENDPOINT_FILE.is_file():
-        try:
-            data = json.loads(ENDPOINT_FILE.read_text(encoding="utf-8"))
-            addr = str(data.get("address") or "").strip()
-            csrf = str(data.get("csrf_token") or "").strip()
-            if addr and csrf:
-                return addr, csrf
-        except Exception:
-            pass
-    return "", ""
-
-
-def check_antigravity_reachable() -> bool:
-    addr, csrf = load_antigravity_endpoint()
+def _probe_antigravity_endpoint(addr: str, csrf: str, *, timeout: float = 2.5) -> bool:
     if not addr or not csrf:
         return False
     try:
@@ -124,11 +107,82 @@ def check_antigravity_reachable() -> bool:
                 "x-antigravity-csrf-token": csrf,
             },
             json={"pageSize": 1},
-            timeout=3.0,
+            timeout=timeout,
         )
         return r.status_code == 200
     except Exception:
         return False
+
+
+def _discover_antigravity_daemon_endpoints() -> list[tuple[str, str]]:
+    """Auto-discover live Antigravity language server port & CSRF token from ~/.gemini/antigravity/daemon/hub_*.json."""
+    daemon_dir = Path.home() / ".gemini" / "antigravity" / "daemon"
+    if not daemon_dir.is_dir():
+        return []
+    hub_files = sorted(
+        daemon_dir.glob("hub_*.json"),
+        key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+        reverse=True,
+    )
+    candidates: list[tuple[str, str]] = []
+    for hf in hub_files[:8]:
+        try:
+            data = json.loads(hf.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict):
+                continue
+            port = data.get("httpPort") or data.get("port")
+            csrf = str(data.get("csrfToken") or data.get("csrf_token") or "").strip()
+            if port and csrf:
+                candidates.append((f"localhost:{int(port)}", csrf))
+        except Exception:
+            continue
+    return candidates
+
+
+def load_antigravity_endpoint(*, verify: bool = True) -> tuple[str, str]:
+    candidates: list[tuple[str, str, bool]] = []
+    env_addr = os.getenv("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    env_csrf = os.getenv("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    if env_addr and env_csrf:
+        candidates.append((env_addr, env_csrf, False))
+
+    cached_addr, cached_csrf = "", ""
+    if ENDPOINT_FILE.is_file():
+        try:
+            data = json.loads(ENDPOINT_FILE.read_text(encoding="utf-8-sig"))
+            cached_addr = str(data.get("address") or "").strip()
+            cached_csrf = str(data.get("csrf_token") or "").strip()
+            if cached_addr and cached_csrf:
+                candidates.append((cached_addr, cached_csrf, False))
+        except Exception:
+            pass
+
+    for d_addr, d_csrf in _discover_antigravity_daemon_endpoints():
+        if (d_addr, d_csrf) != (cached_addr, cached_csrf):
+            candidates.append((d_addr, d_csrf, True))
+
+    if not verify:
+        return (candidates[0][0], candidates[0][1]) if candidates else ("", "")
+
+    for addr, csrf, should_cache in candidates:
+        if _probe_antigravity_endpoint(addr, csrf):
+            if should_cache or (addr, csrf) != (cached_addr, cached_csrf):
+                try:
+                    ENDPOINT_FILE.parent.mkdir(parents=True, exist_ok=True)
+                    ENDPOINT_FILE.write_text(
+                        json.dumps({"address": addr, "csrf_token": csrf}, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                    log(f"Auto-discovered live Antigravity endpoint: http://{addr}")
+                except Exception:
+                    pass
+            return addr, csrf
+    return "", ""
+
+
+def check_antigravity_reachable() -> bool:
+    addr, csrf = load_antigravity_endpoint(verify=True)
+    return bool(addr and csrf)
 
 
 def safe_name(value: str, fallback: str = "item") -> str:
@@ -367,8 +421,10 @@ def run_rea_video_decompose(video_path: Path, out_dir: Path) -> Path:
     cmd = [rea_exe, "decompose", str(video_path), "-o", str(out_dir)]
     log(f"Running rea-video decompose: {' '.join(cmd)}")
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
-    if proc.returncode != 0:
-        log(f"rea-video decompose stderr: {(proc.stderr or "")[-600:]}")
+    if proc.returncode != 0 or not (out_dir / "breakdown.json").is_file():
+        err_tail = (proc.stderr or proc.stdout or "")[-600:]
+        log(f"rea-video decompose stderr: {err_tail}")
+        raise RuntimeError(f"rea-video 预拆解参考视频失败 ({video_path.name}): {err_tail}")
     return out_dir
 
 
@@ -1058,27 +1114,26 @@ def run_codex_engine(
     return summary, scripts, effective_tid
 
 
-def run_antigravity_batch_engine(
+ANTIGRAVITY_MAX_ROWS_PER_CHUNK = 6
+
+
+def _run_antigravity_chunk_once(
     *,
     job_id: str,
-    pending_rows: list[dict[str, Any]],
+    chunk_rows: list[dict[str, Any]],
+    chunk_label: str,
     analysis_prompt: str,
     script_count: int,
     script_cols: list[str],
     on_row_ready: Any,
     script_source: str = "product_images",
-) -> str:
-    """Use ONE fixed Antigravity conversation for all pending rows in a sync batch."""
-    addr, csrf = load_antigravity_endpoint()
+) -> tuple[str, list[dict[str, Any]]]:
+    """Run one Antigravity conversation for a bounded slice of rows; returns (conv_id, unfinished_rows)."""
+    addr, csrf = load_antigravity_endpoint(verify=True)
     if not addr or not csrf:
         raise RuntimeError(
-            "未检测到本地 Antigravity ConversationService 端点。请确保 Antigravity 客户端已启动，"
-            f"并已写入端点配置 {ENDPOINT_FILE}（或由 Antigravity 环境启动桥接）。"
+            "未检测到在线的本地 Antigravity ConversationService 端点。请确保 Antigravity 客户端已打开后重试。"
         )
-    for row in pending_rows:
-        if row["scripts_out_path"].exists():
-            row["scripts_out_path"].unlink()
-
     headers = {
         "Content-Type": "application/json",
         "Connect-Protocol-Version": "1",
@@ -1090,14 +1145,14 @@ def run_antigravity_batch_engine(
         else build_antigravity_batch_prompt
     )
     prompt = _batch_builder(
-        pending_rows=pending_rows,
+        pending_rows=chunk_rows,
         analysis_prompt=analysis_prompt,
         script_count=script_count,
         script_cols=script_cols,
         job_id=job_id,
     )
-    title = f"飞书批量脚本生成 · {job_id[-8:]}（{len(pending_rows)}条）"[:80]
-    log(f"Creating SINGLE fixed Antigravity batch conversation via http://{addr} for {len(pending_rows)} rows ({job_id})")
+    title = f"飞书批量脚本生成 · {job_id[-8:]} {chunk_label}（{len(chunk_rows)}条）"[:80]
+    log(f"Creating Antigravity conversation via http://{addr} for {chunk_label} ({len(chunk_rows)} rows, {job_id})")
     with httpx.Client(timeout=30.0) as client:
         resp = client.post(
             f"http://{addr}/product.v1.ConversationService/CreateConversation",
@@ -1111,23 +1166,22 @@ def run_antigravity_batch_engine(
         if resp.status_code != 200:
             raise RuntimeError(f"调用 Antigravity CreateConversation 失败: HTTP {resp.status_code} {resp.text[:300]}")
         conv_id = ((resp.json().get("conversation") or {}).get("id")) or ""
-    log(f"Fixed batch Antigravity conversation started: {conv_id} for {len(pending_rows)} rows")
+    log(f"Antigravity conversation started: {conv_id} for {chunk_label} ({len(chunk_rows)} rows)")
     post_progress(
         job_id,
         status="analyzing",
-        current_stage=f"已在固定 Antigravity 会话（{conv_id[:8]}）中连续解析 {len(pending_rows)} 条记录…",
-        log=f"本批次固定使用单个 Antigravity 会话：{conv_id}（共 {len(pending_rows)} 条待解析）",
+        current_stage=f"Antigravity 会话（{conv_id[:8]}）正在生成分批 {chunk_label}（本批 {len(chunk_rows)} 条）…",
+        log=f"启动 Antigravity 会话 {conv_id} 处理分批 {chunk_label}（{len(chunk_rows)} 条记录）",
     )
 
-    row_by_rid = {row["rid"]: row for row in pending_rows}
+    row_by_rid = {row["rid"]: row for row in chunk_rows}
     remaining = set(row_by_rid.keys())
-    total_pending = len(pending_rows)
-    deadline = time.time() + max(900, 600 * total_pending)
+    total_chunk = len(chunk_rows)
+    deadline = time.time() + max(900, 600 * total_chunk)
 
     def _collect_and_flush() -> None:
         if not remaining:
             return
-        # Check direct scripts_out.json first
         for rid in list(remaining):
             row = row_by_rid[rid]
             out_p = row["scripts_out_path"]
@@ -1135,14 +1189,14 @@ def run_antigravity_batch_engine(
                 try:
                     summary, scripts = parse_scripts_output(out_p, "", script_cols)
                     if len(scripts) >= script_count:
-                        log(f"Detected scripts_out.json for {rid} ({len(scripts)} scripts) in fixed conv {conv_id}")
+                        log(f"Detected scripts_out.json for {rid} ({len(scripts)} scripts) in conv {conv_id}")
                         on_row_ready(row, summary, scripts)
                         remaining.discard(rid)
                 except Exception:
                     pass
         if not remaining:
             return
-        extracted_map = _extract_batch_scripts_from_antigravity(conv_id, remaining, total_pending)
+        extracted_map = _extract_batch_scripts_from_antigravity(conv_id, remaining, total_chunk)
         for rid, raw_obj in extracted_map.items():
             if rid not in remaining:
                 continue
@@ -1150,7 +1204,7 @@ def run_antigravity_batch_engine(
             try:
                 summary, scripts = parse_scripts_output(row["scripts_out_path"], "", script_cols, raw_obj=raw_obj)
                 if len(scripts) >= script_count:
-                    log(f"Extracted {len(scripts)} scripts for {rid} ({row['product_name']}) from fixed Antigravity conv {conv_id}!")
+                    log(f"Extracted {len(scripts)} scripts for {rid} ({row['product_name']}) from Antigravity conv {conv_id}!")
                     on_row_ready(row, summary, scripts)
                     remaining.discard(rid)
             except Exception as exc:
@@ -1159,7 +1213,7 @@ def run_antigravity_batch_engine(
     while time.time() < deadline and remaining:
         _collect_and_flush()
         if not remaining:
-            return conv_id
+            return conv_id, []
         if conv_id:
             try:
                 st = httpx.post(
@@ -1173,19 +1227,66 @@ def run_antigravity_batch_engine(
                     if run_state == "RUN_STATE_IDLE":
                         time.sleep(3)
                         _collect_and_flush()
-                        if not remaining:
-                            return conv_id
-                        missing_list = ", ".join(sorted(remaining))
-                        raise RuntimeError(f"Antigravity 固定批次对话 {conv_id} 已结束，但仍有未产出完整脚本的记录：{missing_list}")
-            except RuntimeError:
-                raise
+                        unfinished = [r for r in chunk_rows if r["rid"] in remaining]
+                        return conv_id, unfinished
             except Exception:
                 pass
         time.sleep(4)
-    if remaining:
-        missing_list = ", ".join(sorted(remaining))
-        raise RuntimeError(f"等待 Antigravity 固定批次对话 ({conv_id}) 生成脚本超时，未完成记录：{missing_list}")
-    return conv_id
+
+    unfinished = [r for r in chunk_rows if r["rid"] in remaining]
+    return conv_id, unfinished
+
+
+def run_antigravity_batch_engine(
+    *,
+    job_id: str,
+    pending_rows: list[dict[str, Any]],
+    analysis_prompt: str,
+    script_count: int,
+    script_cols: list[str],
+    on_row_ready: Any,
+    script_source: str = "product_images",
+) -> str:
+    """Process all pending rows via Antigravity in bounded chunks (<=6 rows/conv) with auto-continuation."""
+    for row in pending_rows:
+        if row["scripts_out_path"].exists():
+            row["scripts_out_path"].unlink()
+
+    chunks = [
+        pending_rows[i : i + ANTIGRAVITY_MAX_ROWS_PER_CHUNK]
+        for i in range(0, len(pending_rows), ANTIGRAVITY_MAX_ROWS_PER_CHUNK)
+    ]
+    last_conv_id = ""
+    total_chunks = len(chunks)
+    for c_idx, chunk in enumerate(chunks, start=1):
+        to_process = list(chunk)
+        attempt = 0
+        while to_process:
+            attempt += 1
+            label = f"[{c_idx}/{total_chunks}]" if attempt == 1 else f"[{c_idx}/{total_chunks} 续跑#{attempt}]"
+            conv_id, unfinished = _run_antigravity_chunk_once(
+                job_id=job_id,
+                chunk_rows=to_process,
+                chunk_label=label,
+                analysis_prompt=analysis_prompt,
+                script_count=script_count,
+                script_cols=script_cols,
+                on_row_ready=on_row_ready,
+                script_source=script_source,
+            )
+            last_conv_id = conv_id
+            if not unfinished:
+                break
+            # Auto-continue as long as forward progress was made (or 1 retry even if 0 progress)
+            progressed = len(unfinished) < len(to_process)
+            if not progressed and attempt >= 2:
+                missing_list = ", ".join(r["rid"] for r in unfinished)
+                raise RuntimeError(
+                    f"Antigravity 分批会话 {conv_id} {label} 结束，仍有未产出完整脚本的记录：{missing_list}"
+                )
+            log(f"Chunk {label} finished partial ({len(to_process) - len(unfinished)}/{len(to_process)}); auto-continuing {len(unfinished)} remaining rows...")
+            to_process = unfinished
+    return last_conv_id
 
 
 def run_antigravity_engine(prompt: str, work_dir: Path, output_json_path: Path, script_cols: list[str], title: str) -> tuple[str, list[dict[str, Any]]]:
@@ -1516,6 +1617,17 @@ def process_sync_job(claimed: dict[str, Any]) -> None:
                     log=f"行 {rid}（{product_name}）按产品图自主设计分镜（产品图 {len(image_locals)} 张；单动作参考视频：{'已入库' if video_local else '无'}）",
                 )
             pending_rows.append(row_info)
+            if engine == "antigravity" and len(pending_rows) >= ANTIGRAVITY_MAX_ROWS_PER_CHUNK:
+                run_antigravity_batch_engine(
+                    job_id=job_id,
+                    pending_rows=list(pending_rows),
+                    analysis_prompt=analysis_prompt,
+                    script_count=script_count,
+                    script_cols=script_cols,
+                    on_row_ready=lambda r, s, sc: _writeback_row(r, s, sc, engine_used="antigravity"),
+                    script_source=script_source,
+                )
+                pending_rows.clear()
 
         # Phase 2: Generate scripts for ALL pending rows using ONE fixed conversation for this batch
         if pending_rows:
