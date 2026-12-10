@@ -485,6 +485,27 @@ def apply_effective_render_rules(
     mode = audio_mode if audio_mode in {"ambient_only", "mute", "auto"} else "ambient_only"
 
     if mode in {"ambient_only", "mute"}:
+        # Also sanitize global project/metadata context so BPM / soundtrack phrases never leak into positive prompts
+        proj_ctx = effective.get("project")
+        if isinstance(proj_ctx, dict):
+            for p_key in ("synopsis", "style", "global_context", "audio_style"):
+                if isinstance(proj_ctx.get(p_key), str) and proj_ctx[p_key].strip():
+                    proj_ctx[p_key] = strip_music_from_audio_direction(proj_ctx[p_key])
+            if isinstance(proj_ctx.get("constraints"), list):
+                proj_ctx["constraints"] = [
+                    cleaned
+                    for c in proj_ctx["constraints"]
+                    if isinstance(c, str) and (cleaned := strip_music_from_audio_direction(c))
+                ]
+        meta_ctx = effective.get("metadata")
+        if isinstance(meta_ctx, dict):
+            for m_key in ("全局设定", "配乐", "背景音乐", "声音风格"):
+                if isinstance(meta_ctx.get(m_key), str):
+                    if m_key in {"配乐", "背景音乐"}:
+                        meta_ctx[m_key] = ""
+                    elif meta_ctx[m_key].strip():
+                        meta_ctx[m_key] = strip_music_from_audio_direction(meta_ctx[m_key])
+
         music_guard = (
             "严禁生成任何背景音乐、配乐、人声或声音；画面保持安静"
             if mode == "mute"

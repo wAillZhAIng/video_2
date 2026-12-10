@@ -1248,9 +1248,21 @@ def run_antigravity_batch_engine(
     script_source: str = "product_images",
 ) -> str:
     """Process all pending rows via Antigravity in bounded chunks (<=6 rows/conv) with auto-continuation."""
+    still_needed: list[dict[str, Any]] = []
     for row in pending_rows:
-        if row["scripts_out_path"].exists():
-            row["scripts_out_path"].unlink()
+        out_p = row["scripts_out_path"]
+        if out_p.exists():
+            cached = try_read_valid_scripts_json(out_p, script_cols)
+            if cached is not None:
+                summary_c, scripts_c = cached
+                log(f"Reusing valid pre-generated scripts_out.json for {row['rid']} ({row['product_name']})")
+                on_row_ready(row, summary_c, scripts_c, "antigravity")
+                continue
+            out_p.unlink()
+        still_needed.append(row)
+    pending_rows = still_needed
+    if not pending_rows:
+        return "cached"
 
     chunks = [
         pending_rows[i : i + ANTIGRAVITY_MAX_ROWS_PER_CHUNK]
@@ -1350,11 +1362,13 @@ def video2_post(
     raise RuntimeError(f"连接 video_2 失败 ({path}): {last_exc}")
 
 
-def post_progress(job_id: str, **kwargs: Any) -> None:
+def post_progress(job_id: str, **kwargs: Any) -> dict[str, Any]:
     try:
-        video2_post(f"/api/feishu/bridge/sync/{job_id}/progress", json_body=kwargs, timeout=15.0, retries=3)
+        res = video2_post(f"/api/feishu/bridge/sync/{job_id}/progress", json_body=kwargs, timeout=15.0, retries=3)
+        return res if isinstance(res, dict) else {}
     except Exception as exc:
         log(f"Progress update warning: {exc}")
+        return {}
 
 
 class SyncCheckpoint:
@@ -1446,8 +1460,17 @@ def process_sync_job(claimed: dict[str, Any]) -> None:
         processed = 0
         pending_rows: list[dict[str, Any]] = []
 
+        def _refresh_feishu_token() -> str:
+            nonlocal token
+            dto = post_progress(job_id, refresh_token=True)
+            fresh = str(dto.get("tenant_access_token") or "").strip()
+            if fresh:
+                token = fresh
+                log("Refreshed Feishu tenant_access_token from video_2 server.")
+            return token
+
         def _writeback_row(row: dict[str, Any], summary: str, scripts: list[dict[str, Any]], engine_used: str | None = None) -> None:
-            nonlocal processed
+            nonlocal processed, token
             rid_w = row["rid"]
             prod_w = row["product_name"]
             task_w = row["task_name"]
@@ -1459,7 +1482,14 @@ def process_sync_job(claimed: dict[str, Any]) -> None:
                 log=f"正在回写飞书列（{rid_w}）：{', '.join(s['column'] for s in scripts)}",
             )
             update_fields = {s["column"]: s["text"] for s in scripts}
-            feishu_update_record(api_base, token, app_token, table_id, rid_w, update_fields)
+            try:
+                feishu_update_record(api_base, token, app_token, table_id, rid_w, update_fields)
+            except Exception as exc:
+                if any(code in str(exc) for code in ("99991663", "99991661", "99991664", "Invalid access token")):
+                    _refresh_feishu_token()
+                    feishu_update_record(api_base, token, app_token, table_id, rid_w, update_fields)
+                else:
+                    raise
             checkpoint.mark_stage(rid_w, "feishu_written")
             _normalize_scripts_into_remote_cache(scripts, job_id=job_id)
             video2_post(
@@ -1522,26 +1552,29 @@ def process_sync_job(claimed: dict[str, Any]) -> None:
                 image_locals.append(img_path)
 
             # 2. Upload media to vast.ai video_2 so one-click video generation can use them immediately
-            file_specs: list[tuple[str, Path, str]] = []
-            if video_local and video_local.is_file():
-                file_specs.append(("video", video_local, "video/mp4"))
-            for img_p in image_locals:
-                file_specs.append(("images", img_p, "application/octet-stream"))
-            up_resp = video2_post(
-                f"/api/feishu/bridge/sync/{job_id}/upload-media",
-                data={
-                    "feishu_record_id": rid,
-                    "product_name": product_name,
-                    "task_name": task_name,
-                    "local_video_path": str(video_local) if video_local else "",
-                    "local_image_paths_json": json.dumps([str(p) for p in image_locals], ensure_ascii=False),
-                },
-                file_specs=file_specs,
-                timeout=300.0,
-                retries=4,
-            )
-            if up_resp.status_code != 200:
-                raise RuntimeError(f"上传素材到 video_2 失败: HTTP {up_resp.status_code} {up_resp.text[:300]}")
+            already_decomposed = bool(video_local and (rec_dir / "rea_out" / "breakdown.json").is_file() and not image_locals)
+            if not (checkpoint.has_stage(rid, "media_uploaded") or (already_decomposed and not force_rerun)):
+                file_specs: list[tuple[str, Path, str]] = []
+                if video_local and video_local.is_file():
+                    file_specs.append(("video", video_local, "video/mp4"))
+                for img_p in image_locals:
+                    file_specs.append(("images", img_p, "application/octet-stream"))
+                up_resp = video2_post(
+                    f"/api/feishu/bridge/sync/{job_id}/upload-media",
+                    data={
+                        "feishu_record_id": rid,
+                        "product_name": product_name,
+                        "task_name": task_name,
+                        "local_video_path": str(video_local) if video_local else "",
+                        "local_image_paths_json": json.dumps([str(p) for p in image_locals], ensure_ascii=False),
+                    },
+                    file_specs=file_specs,
+                    timeout=300.0,
+                    retries=4,
+                )
+                if up_resp.status_code != 200:
+                    raise RuntimeError(f"上传素材到 video_2 失败: HTTP {up_resp.status_code} {up_resp.text[:300]}")
+                checkpoint.mark_stage(rid, "media_uploaded")
 
             # 3. Check existing scripts in Feishu
             existing_scripts = []

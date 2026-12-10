@@ -322,7 +322,7 @@ def command_for(settings, snapshot, destination, music_assets=()):
     return command
 
 
-def run_render(settings, session_factory, identifier, music_assets=()):
+def run_render(settings, session_factory, identifier, music_assets=(), qihao_audio=None):
     with session_factory() as session:
         claimed = session.execute(update(AssemblyRender).where(AssemblyRender.id==identifier,AssemblyRender.status=='queued').values(status='running'))
         session.commit()
@@ -416,15 +416,19 @@ def run_render(settings, session_factory, identifier, music_assets=()):
             if process.returncode:
                 raise RuntimeError(f'FFmpeg exit={process.returncode}；查看 {logfile}')
         tools = replace(settings, ffmpeg_path=snapshot['service_snapshot']['settings'].get('ffmpeg_path') or settings.ffmpeg_path, ffprobe_path=snapshot['service_snapshot']['settings'].get('ffprobe_path') or settings.ffprobe_path)
+        if qihao_audio:
+            from app.services.qihao_full_audio import mux_qihao75_master_audio
+            mux_qihao75_master_audio(dest, qihao_audio, snapshot_duration=snapshot['duration'], ffmpeg_path=tools.ffmpeg_path)
         checks = inspect_media(dest, tools)
         if any(check['status'] == 'failed' for check in checks):
             raise RuntimeError('成片完整解码检查失败')
         actual = probe(dest, tools)
         if (actual['width'],actual['height'])!=(snapshot['output']['width'],snapshot['output']['height']) or abs(actual['fps']-snapshot['output']['fps'])>.001:
             raise RuntimeError('实际成片分辨率或帧率与请求输出不符')
-        if snapshot['output']['audio_policy']=='mute' and actual['has_audio']:
+        expect_muted = snapshot['output']['audio_policy']=='mute' and not qihao_audio
+        if expect_muted and actual['has_audio']:
             raise RuntimeError('请求静音但实际输出包含音轨')
-        if snapshot['output']['audio_policy']!='mute' and not actual['has_audio']:
+        if not expect_muted and not actual['has_audio']:
             raise RuntimeError('请求保留音轨但实际输出缺少音轨')
         if abs(actual['duration'] - snapshot['duration']) > 1.1 / snapshot['output']['fps'] or abs(actual['frames'] - snapshot['expected_frames']) > 1:
             raise RuntimeError(f'输出时长/帧数不符合时间线：actual={actual["duration"]}/{actual["frames"]}, expected={snapshot["duration"]}/{snapshot["expected_frames"]}')
@@ -446,6 +450,8 @@ def run_render(settings, session_factory, identifier, music_assets=()):
                      'placements': cue['placements']}
                     for cue, audio in zip(snapshot['background_music'], music_assets)
                 ]}
+            if qihao_audio and qihao_audio.get('receipt'):
+                row.metadata_json = {**row.metadata_json, 'qihao75_full_audio': qihao_audio['receipt']}
             service = session.get(AIService, snapshot['service_snapshot']['service_id'])
             if service and service.revision == snapshot['service_snapshot']['service_revision']:
                 previous_effects = service.capabilities_json.get('transitions',{}).get('effects',[])
@@ -483,10 +489,17 @@ async def assembly_worker(settings, session_factory):
                 snapshot = row.snapshot_json if row else {}
             if identifier:
                 sounds = ()
-                if snapshot.get('background_music'):
+                qihao_audio = None
+                if snapshot.get('qihao75_full_audio', {}).get('enabled'):
+                    from app.services.qihao_full_audio import prepare_qihao75_render_audio
+                    qihao_audio = await prepare_qihao75_render_audio(settings, session_factory, identifier, snapshot)
+                    if qihao_audio is None:
+                        await asyncio.sleep(0.5)
+                        continue
+                elif snapshot.get('background_music'):
                     sounds = await prepare_render(settings, session_factory, identifier, snapshot)
                 if sounds is not None:
-                    await asyncio.to_thread(run_render, settings, session_factory, identifier, sounds)
+                    await asyncio.to_thread(run_render, settings, session_factory, identifier, sounds, qihao_audio)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

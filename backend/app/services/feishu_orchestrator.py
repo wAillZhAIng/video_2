@@ -401,8 +401,16 @@ def update_sync_progress(session: Session, job_id: str, payload: dict[str, Any])
     job = session.get(FeishuSyncJob, job_id)
     if not job:
         raise AppError(404, "feishu_sync_job_missing", "飞书同步任务不存在")
+    fresh_token: str | None = None
+    if payload.get("refresh_token"):
+        _, cfg, secret = get_active_feishu_service(session)
+        client = FeishuClient(cfg["app_id"], secret, base_url=cfg["api_base_url"])
+        fresh_token = client.get_tenant_access_token(force_refresh=True)
     if job.status in ("cancelled", "paused"):
-        return sync_job_dto(job)
+        dto = sync_job_dto(job)
+        if fresh_token:
+            dto["tenant_access_token"] = fresh_token
+        return dto
     if payload.get("status"):
         job.status = str(payload["status"])
     prog = dict(job.progress_json or {})
@@ -416,7 +424,10 @@ def update_sync_progress(session: Session, job_id: str, payload: dict[str, Any])
     job.progress_json = prog
     job.updated_at = utcnow()
     session.commit()
-    return sync_job_dto(job)
+    dto = sync_job_dto(job)
+    if fresh_token:
+        dto["tenant_access_token"] = fresh_token
+    return dto
 
 
 def ingest_record_media(
@@ -571,6 +582,57 @@ def complete_record_sync(session: Session, job_id: str, payload: dict[str, Any])
     rec.sync_status = str(payload.get("sync_status") or "written_back")
     rec.error_message = payload.get("error_message")
     rec.last_sync_job_id = job.id
+    session.flush()
+
+    # If a scoped 75-video `起号视频` batch is actively running with `qihao75_auto_append_synced=True`,
+    # automatically append newly synced `起号视频1..75` rows so all 75 stream into the batch seamlessly.
+    from app.services.qihao_full_audio import is_scoped_qihao75_record
+    if is_scoped_qihao75_record(rec) and rec.scripts_json:
+        active_qihao_batches = [
+            b
+            for b in session.scalars(
+                select(FeishuGenerationBatch)
+                .where(FeishuGenerationBatch.status.in_(["queued", "running"]))
+                .order_by(FeishuGenerationBatch.created_at.desc())
+            )
+            if bool((b.options_json or {}).get("qihao75_auto_append_synced"))
+        ]
+        if active_qihao_batches:
+            target_b = active_qihao_batches[0]
+            existing_items = list(
+                session.scalars(
+                    select(FeishuGenerationQueueItem).where(FeishuGenerationQueueItem.batch_id == target_b.id)
+                )
+            )
+            existing_pairs = {(it.sync_record_id, it.script_index) for it in existing_items}
+            next_order = max((int(it.order_index or 0) for it in existing_items), default=0)
+            added = 0
+            for entry in rec.scripts_json or []:
+                s_idx = int(entry.get("index") or 1)
+                s_text = str(entry.get("text") or "").strip()
+                if not s_text or (rec.id, s_idx) in existing_pairs:
+                    continue
+                next_order += 1
+                s_col = str(entry.get("column") or f"脚本{s_idx}")
+                session.add(
+                    FeishuGenerationQueueItem(
+                        batch_id=target_b.id,
+                        sync_record_id=rec.id,
+                        feishu_record_id=rec.feishu_record_id,
+                        product_name=rec.product_name or "未命名产品",
+                        task_name=rec.task_name or rec.product_name or rec.feishu_record_id,
+                        script_index=s_idx,
+                        script_column=s_col,
+                        script_text=s_text,
+                        status="queued",
+                        order_index=next_order,
+                    )
+                )
+                existing_pairs.add((rec.id, s_idx))
+                added += 1
+            if added:
+                target_b.total_items = int(target_b.total_items or 0) + added
+
     session.commit()
     return sync_record_dto(rec)
 
@@ -887,12 +949,15 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
     from app.services import project_reference_videos as prv_service
     from app.services.studio_pipeline import create_pipeline
 
+    from app.services.qihao_full_audio import is_scoped_qihao75_record
+
     rec = session.get(FeishuSyncRecord, item.sync_record_id)
     if not rec:
         raise AppError(404, "feishu_record_missing", "对应的飞书同步记录不存在")
 
+    scoped_qihao75 = is_scoped_qihao75_record(rec)
     opts = dict(batch.options_json or {})
-    audio_mode = str(opts.get("audio_mode") or "ambient_only")
+    audio_mode = "mute" if scoped_qihao75 else str(opts.get("audio_mode") or "ambient_only")
     if audio_mode not in {"ambient_only", "mute", "auto"}:
         audio_mode = "ambient_only"
     _raw_mode = str(opts.get("reference_video_mode") or "")
@@ -914,6 +979,15 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
         raise AppError(422, "feishu_script_no_shots", f"{item.script_column} 无法解析出分镜，请检查脚本格式")
 
     parsed, cleaning_audit = apply_effective_render_rules(normalized, audio_mode=audio_mode)
+    if scoped_qihao75:
+        parsed["qihao75_full_audio"] = {
+            "enabled": True,
+            "sync_record_id": rec.id,
+            "feishu_record_id": rec.feishu_record_id,
+            "feishu_table_id": rec.feishu_table_id,
+            "product_name": rec.product_name,
+            "reference_video_id": rec.reference_video_id,
+        }
     parsed["normalized_snapshot"] = {
         "parse_mode": normalized.get("parse_mode"),
         "cache_key": normalized.get("cache_key"),
@@ -1579,7 +1653,14 @@ def _start_repair_item(session: Session, settings, rep: FeishuRepairItem) -> Non
 
     batch = session.get(FeishuGenerationBatch, rep.batch_id)
     opts = dict((batch.options_json if batch else None) or {})
-    audio_mode = str(opts.get("audio_mode") or "ambient_only")
+    latest_script = session.scalar(
+        select(m.ScriptRevision)
+        .where(m.ScriptRevision.project_id == rep.project_id)
+        .order_by(m.ScriptRevision.revision.desc())
+        .limit(1)
+    )
+    scoped_qihao75_rep = bool(((latest_script.parsed_json if latest_script else None) or {}).get("qihao75_full_audio", {}).get("enabled"))
+    audio_mode = "mute" if scoped_qihao75_rep else str(opts.get("audio_mode") or "ambient_only")
     shot_ids = list(rep.shot_ids_json or [])
     if not shot_ids:
         shot_ids = [

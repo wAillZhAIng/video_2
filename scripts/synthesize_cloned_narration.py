@@ -1,0 +1,171 @@
+"""Dedicated zero-shot voice-cloning narration synthesizer for scoped full-video narration.
+
+Keeps `scripts/run_cosyvoice3.py` 100% untouched (preserving its pinned runtime manifest SHA-256)
+while providing clean multi-sentence zero-shot / cross-lingual narration synthesis via Fun-CosyVoice3-0.5B-2512.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import random
+import re
+import sys
+import time
+from pathlib import Path
+
+
+def _split_long_monologue(text: str, max_chars: int = 320) -> list[str]:
+    """Keep short/medium monologues (<=320 chars, ~15-25s) as one continuous utterance for seamless prosody;
+    split longer monologues (e.g. 35-45s) cleanly at sentence boundaries so CosyVoice3 never truncates."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if not cleaned:
+        return []
+    if len(cleaned) <= max_chars:
+        return [cleaned]
+    parts = [p.strip() for p in re.split(r"(?<=[.!?。！？；;])\s*", cleaned) if p.strip()]
+    if not parts:
+        return [cleaned]
+    chunks: list[str] = []
+    cur = ""
+    for sent in parts:
+        cand = f"{cur} {sent}".strip() if cur else sent
+        if cur and len(cand) > max_chars:
+            chunks.append(cur)
+            cur = sent
+        else:
+            cur = cand
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--job", required=True, help="Path to JSON synthesis request")
+    args = parser.parse_args()
+
+    t0 = time.monotonic()
+    req = json.loads(Path(args.job).read_text(encoding="utf-8"))
+    repo_dir = Path(req.get("repo_dir") or "/workspace/vf-runtimes/cosyvoice3/repo").resolve()
+    model_dir = Path(req.get("model_dir") or "/workspace/vf-runtimes/cosyvoice3/model").resolve()
+    ref_wav = Path(req["reference_audio_path"]).resolve()
+    out_wav = Path(req["output_path"]).resolve()
+    target_text = str(req["target_text"] or "").strip()
+    prompt_text = str(req.get("prompt_text") or "").strip()
+    speed = max(0.75, min(1.35, float(req.get("speed") or 1.0)))
+    seed = int(req.get("seed") or 20261210) & 0xFFFFFFFF
+    mode = str(req.get("mode") or ("zero_shot" if prompt_text else "cross_lingual"))
+
+    if not ref_wav.is_file():
+        raise FileNotFoundError(f"Reference vocal WAV missing: {ref_wav}")
+    if not target_text:
+        raise ValueError("target_text is empty")
+
+    os.environ.update(
+        {
+            "HF_HUB_OFFLINE": "1",
+            "TRANSFORMERS_OFFLINE": "1",
+            "MODELSCOPE_OFFLINE": "1",
+            "TOKENIZERS_PARALLELISM": "false",
+            "OMP_NUM_THREADS": "2",
+            "MKL_NUM_THREADS": "2",
+        }
+    )
+    sys.path.insert(0, str(repo_dir))
+    sys.path.insert(0, str(repo_dir / "third_party/Matcha-TTS"))
+    os.chdir(repo_dir)
+
+    with contextlib.redirect_stdout(sys.stderr):
+        import numpy as np
+        import soundfile as sf
+        import torch
+        from cosyvoice.cli.cosyvoice import AutoModel
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if device == "cuda":
+        torch.cuda.manual_seed_all(seed)
+
+    with contextlib.redirect_stdout(sys.stderr):
+        model = AutoModel(model_dir=str(model_dir), load_trt=False, load_vllm=False, fp16=False)
+
+    sr = int(model.sample_rate)
+    chunks = _split_long_monologue(target_text, max_chars=320)
+    pause_samples = np.zeros(int(0.18 * sr), dtype=np.float32)
+    segments_audio: list[np.ndarray] = []
+
+    effective_prompt = (
+        prompt_text
+        if "<|endofprompt|>" in prompt_text
+        else f"You are a helpful assistant.<|endofprompt|>{prompt_text}"
+    )
+
+    with torch.inference_mode(), contextlib.redirect_stdout(sys.stderr):
+        for idx, chunk in enumerate(chunks):
+            if mode == "zero_shot" and prompt_text:
+                gen = model.inference_zero_shot(
+                    chunk,
+                    effective_prompt,
+                    str(ref_wav),
+                    stream=False,
+                    speed=speed,
+                    text_frontend=False,
+                )
+            else:
+                eff_text = (
+                    chunk
+                    if "<|endofprompt|>" in chunk
+                    else f"You are a helpful assistant.<|endofprompt|>{chunk}"
+                )
+                gen = model.inference_cross_lingual(
+                    eff_text,
+                    str(ref_wav),
+                    stream=False,
+                    speed=speed,
+                    text_frontend=False,
+                )
+            chunk_parts: list[np.ndarray] = []
+            for res in gen:
+                arr = res["tts_speech"].detach().float().cpu().numpy()
+                if arr.ndim == 2 and arr.shape[0] >= 1:
+                    chunk_parts.append(arr[0])
+            if chunk_parts:
+                if segments_audio:
+                    segments_audio.append(pause_samples)
+                segments_audio.append(np.concatenate(chunk_parts))
+
+    if not segments_audio:
+        raise RuntimeError("CosyVoice3 returned empty audio")
+
+    waveform = np.concatenate(segments_audio).astype(np.float32)
+    peak = float(np.max(np.abs(waveform)) + 1e-9)
+    if peak > 0.94:
+        waveform = waveform * (0.94 / peak)
+
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(out_wav), waveform, sr, format="WAV", subtype="PCM_16")
+    duration_s = round(float(waveform.size) / float(sr), 4)
+    print(
+        json.dumps(
+            {
+                "status": "succeeded",
+                "output_path": str(out_wav),
+                "sample_rate": sr,
+                "duration_seconds": duration_s,
+                "chunks": len(chunks),
+                "device": device,
+                "elapsed_seconds": round(time.monotonic() - t0, 3),
+            },
+            ensure_ascii=False,
+        ),
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

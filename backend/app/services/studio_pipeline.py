@@ -1286,6 +1286,19 @@ def _queue_automatic_render(session, settings, run, nodes, *, retry=False):
     assembly=m.Assembly(project_id=run.project_id,name='自动成片' if target else '自动生成草稿（待人工审核）',timeline_json=timeline)
     session.add(assembly);session.flush()
     snapshot={**timeline,'project_id':run.project_id,'assembly_revision':assembly.revision,'assembly_name':assembly.name}
+    latest_script_rev = session.scalar(
+        select(m.ScriptRevision)
+        .where(m.ScriptRevision.project_id == run.project_id)
+        .order_by(m.ScriptRevision.revision.desc())
+        .limit(1)
+    )
+    qihao_cfg = ((latest_script_rev.parsed_json if latest_script_rev else None) or {}).get('qihao75_full_audio')
+    if isinstance(qihao_cfg, dict) and qihao_cfg.get('enabled'):
+        from app.services.background_music import freeze_service as _freeze_music_service
+        snapshot['qihao75_full_audio'] = {
+            **qihao_cfg,
+            'music_service_snapshot': _freeze_music_service(session, run.project_id),
+        }
     if _explicit_route(route):snapshot['task_route_snapshot']=copy.deepcopy(route)
     render=m.AssemblyRender(assembly_id=assembly.id,version=1,kind='render',snapshot_json=snapshot)
     session.add(render);session.flush()
