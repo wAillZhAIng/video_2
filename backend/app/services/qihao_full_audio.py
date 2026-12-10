@@ -365,18 +365,35 @@ def _extract_best_vocal_prompt_wav(
                 i1 = min(vocal_24k.size, int(t1 * sr))
                 if i1 - i0 > sr:
                     rms = float(np.sqrt(np.mean(vocal_24k[i0:i1].astype(np.float64) ** 2)) + 1e-9)
-                    # Prefer ~5.5-7.5s windows with strong vocal presence
+                    # Prefer ~5.5-7.5s windows that end at a real inter-sentence pause (prevents next-word phoneme bleed)
+                    next_gap = (
+                        float(segments[j + 1]["start"]) - t1
+                        if (j + 1) < n
+                        else 0.5
+                    )
+                    pause_bonus = 1.2 if next_gap >= 0.18 else (-0.8 if next_gap < 0.04 else 0.0)
+                    punct_bonus = 0.6 if str(seg.get("text") or "").strip().endswith((".", "!", "?", "。", "！", "？")) else 0.0
                     len_bonus = -abs(span - 6.2) * 0.08
-                    score = float(20.0 * np.log10(rms)) + len_bonus
+                    score = float(20.0 * np.log10(rms)) + len_bonus + pause_bonus + punct_bonus
                     if score > best_score:
                         best_score = score
                         best_group = list(group)
 
     if not best_group:
         best_group = segments[: min(3, len(segments))]
-    t_start = max(0.0, float(best_group[0]["start"]) - 0.06)
-    t_end = min(float(vocal_24k.size) / sr, float(best_group[-1]["end"]) + 0.05)
+    last_seg = best_group[-1]
+    last_idx = next((idx for idx, s in enumerate(segments) if s is last_seg), len(segments) - 1)
+    gap_after = (
+        float(segments[last_idx + 1]["start"]) - float(last_seg["end"])
+        if (last_idx + 1) < len(segments)
+        else 0.30
+    )
+    tail_margin = min(0.04, max(-0.04, gap_after * 0.4 - 0.02))
+    t_start = max(0.0, float(best_group[0]["start"]) - 0.04)
+    t_end = min(float(vocal_24k.size) / sr, max(t_start + 1.0, float(last_seg["end"]) + tail_margin))
     prompt_text = " ".join(str(s.get("text") or "").strip() for s in best_group if str(s.get("text") or "").strip()).strip()
+    if prompt_text and prompt_text[-1] not in ".!?。！？":
+        prompt_text += "."
 
     s0 = max(0, int(round(t_start * sr)))
     s1 = min(vocal_24k.size, max(s0 + sr // 2, int(round(t_end * sr))))

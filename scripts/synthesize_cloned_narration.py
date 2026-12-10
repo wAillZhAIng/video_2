@@ -142,6 +142,40 @@ def main() -> int:
         raise RuntimeError("CosyVoice3 returned empty audio")
 
     waveform = np.concatenate(segments_audio).astype(np.float32)
+
+    # Guard against CosyVoice3 post-EOS orphan syllable bleed (<0.42s burst after a >=130ms silence gap near tail)
+    win = max(1, int(0.02 * sr))  # 20ms frames
+    n_f = waveform.size // win
+    if n_f > 40:
+        frames = waveform[: n_f * win].reshape(n_f, win)
+        rms_f = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1) + 1e-12)
+        silence_thr = max(0.008, float(np.percentile(rms_f, 75)) * 0.10)
+        # Find last sustained speech frame, and check if an isolated short burst (<21 frames = 0.42s) follows >=7 quiet frames (140ms)
+        active = np.where(rms_f > silence_thr)[0]
+        if active.size >= 10:
+            last_act = int(active[-1])
+            # Look backwards within the final 1.1s for a >=140ms quiet valley
+            tail_search_start = max(10, last_act - int(1.1 / 0.02))
+            quiet_run = 0
+            cut_frame = None
+            for f_idx in range(last_act, tail_search_start - 1, -1):
+                if rms_f[f_idx] <= silence_thr:
+                    quiet_run += 1
+                    if quiet_run >= 7:
+                        burst_frames = last_act - f_idx
+                        if 1 <= burst_frames <= 21:
+                            cut_frame = f_idx + 2
+                        break
+                else:
+                    if quiet_run > 0:
+                        quiet_run = 0
+            if cut_frame is not None and cut_frame * win > int(1.5 * sr):
+                waveform = waveform[: cut_frame * win]
+
+    fade_tail = min(int(0.045 * sr), waveform.size // 8)
+    if fade_tail > 1:
+        waveform[-fade_tail:] *= np.linspace(1.0, 0.0, fade_tail, dtype=np.float32)
+
     peak = float(np.max(np.abs(waveform)) + 1e-9)
     if peak > 0.94:
         waveform = waveform * (0.94 / peak)
