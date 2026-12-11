@@ -361,8 +361,14 @@ def generation_inputs(session, shot, settings, *, allow_no_visual_references=Fal
             )
     non_deforming_rigid = bool(static_product_shot or intact_non_deforming_shot)
     prompt_project_context = sanitize_context_for_rigid_shot(project_context) if non_deforming_rigid else project_context
+    from app.services.resilience import refilter_embedded_global_context
     visual_text = sanitize_non_deforming_shot_text(shot.visual_prompt or '') if non_deforming_rigid else (shot.visual_prompt or '')
     action_text = sanitize_non_deforming_shot_text(shot.action or '') if non_deforming_rigid else (shot.action or '')
+    if isinstance(qihao_grade_cfg, dict) and qihao_grade_cfg.get('enabled'):
+        from app.services.qihao_color_grade import sanitize_qihao_transition_spoilers
+        visual_text = sanitize_qihao_transition_spoilers(visual_text)
+        action_text = sanitize_qihao_transition_spoilers(action_text)
+    visual_text = refilter_embedded_global_context(visual_text, shot_order=int(shot.order or 1))
     prompt='\n'.join(['subject_definitions:',*definitions,'summary:',
         '[reference generation] '+shot_description,
         'retention_analysis:',*retention,'detailed_description:',

@@ -1011,11 +1011,16 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
             "reference_video_id": rec.reference_video_id,
             "profile": ref_color_profile,
         }
-        for s_dict in parsed.get("shots") or []:
+        from app.services.resilience import refilter_embedded_global_context
+        for idx_clean, s_dict in enumerate(parsed.get("shots") or [], start=1):
+            s_order = int(s_dict.get("order") or idx_clean)
             if isinstance(s_dict.get("visual_prompt"), str):
-                s_dict["visual_prompt"] = sanitize_qihao_transition_spoilers(s_dict["visual_prompt"])
+                vp = sanitize_qihao_transition_spoilers(s_dict["visual_prompt"])
+                s_dict["visual_prompt"] = refilter_embedded_global_context(vp, shot_order=s_order)
             if isinstance(s_dict.get("action"), str):
                 s_dict["action"] = sanitize_qihao_transition_spoilers(s_dict["action"])
+            if isinstance(s_dict.get("narration"), str):
+                s_dict["narration"] = sanitize_qihao_transition_spoilers(s_dict["narration"])
     parsed["normalized_snapshot"] = {
         "parse_mode": normalized.get("parse_mode"),
         "cache_key": normalized.get("cache_key"),
@@ -1711,7 +1716,10 @@ def _start_repair_item(session: Session, settings, rep: FeishuRepairItem) -> Non
 
     # Preserve <Video 1> motion guidance during repair (re-rolling seed via force_shot_ids);
     # only strip motion ref on explicit blackout / no-product outro shots.
-    from app.services.resilience import is_no_product_or_blackout_shot as _is_no_product_shot
+    from app.services.resilience import (
+        is_no_product_or_blackout_shot as _is_no_product_shot,
+        refilter_embedded_global_context,
+    )
     proj_shots = list(
         session.scalars(
             select(m.StoryboardShot)
@@ -1719,6 +1727,23 @@ def _start_repair_item(session: Session, settings, rep: FeishuRepairItem) -> Non
             .order_by(m.StoryboardShot.order.asc())
         )
     )
+    repair_id_set = set(shot_ids)
+    for s_obj in proj_shots:
+        if s_obj.id not in repair_id_set:
+            continue
+        vp_clean = s_obj.visual_prompt or ""
+        act_clean = s_obj.action or ""
+        nar_clean = s_obj.narration or ""
+        if scoped_qihao75_rep:
+            from app.services.qihao_color_grade import sanitize_qihao_transition_spoilers
+            vp_clean = sanitize_qihao_transition_spoilers(vp_clean)
+            act_clean = sanitize_qihao_transition_spoilers(act_clean)
+            nar_clean = sanitize_qihao_transition_spoilers(nar_clean)
+        vp_clean = refilter_embedded_global_context(vp_clean, shot_order=int(s_obj.order or 1))
+        s_obj.visual_prompt = vp_clean
+        s_obj.action = act_clean
+        s_obj.narration = nar_clean
+    session.flush()
     overrides = {s.id: [] for s in proj_shots if _is_no_product_shot(s.visual_prompt)}
     start_payload = PipelineStart(
         dialogue_audio_policy="skip" if audio_mode == "mute" else "auto",
@@ -1733,7 +1758,7 @@ def _start_repair_item(session: Session, settings, rep: FeishuRepairItem) -> Non
         max_retries=2,
         force_shot_ids=shot_ids,
         shot_reference_video_overrides=overrides,
-        auto_tier_routing=bool(opts.get("auto_tier_routing", True)),
+        auto_tier_routing=False if scoped_qihao75_rep else bool(opts.get("auto_tier_routing", True)),
         auto_carryover_frame=bool(opts.get("auto_carryover_frame", True)),
     )
     run = create_pipeline(session, settings, rep.project_id, start_payload)

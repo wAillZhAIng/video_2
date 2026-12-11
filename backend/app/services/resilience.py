@@ -409,12 +409,69 @@ _INLINE_TIMELINE_LIST_RE = re.compile(
     re.IGNORECASE,
 )
 _SHOT_SCOPE_TAG_RE = re.compile(
-    r"[（(]\s*镜头\s*(\d+)(?:\s*[-–—~至]\s*(\d+))?\s*[）)]"
+    r"[（(]\s*(?:镜头|镜)\s*(\d+)(?:\s*[-–—~～至到]\s*(\d+))?\s*[）)]"
 )
+_INLINE_SHOT_REF_RE = re.compile(
+    r"(?:镜头|镜|#)\s*(\d+)(?:\s*[-–—~～至到]\s*(\d+))?"
+)
+_OPENING_ONLY_SUBJECT_RE = re.compile(r"开场(?:发言者|男性|女性|男子|女子|人物|演说)")
 _PACKAGING_PROP_RE = re.compile(r"(?:包装|收纳盒|翻盖盒|礼盒|黑盒|纸盒|海绵槽|EVA海绵|开箱)", re.IGNORECASE)
 _SHOT_MENTIONS_BOX_RE = re.compile(r"(?:盒|箱|包装|海绵|开箱)", re.IGNORECASE)
 _REMOTE_CLAUSE_RE = re.compile(r"配套[^。；;\n]*?遥控器[^。；;\n]*")
 _REF_IMAGE_CALLOUT_RE = re.compile(r"严格(?:按照|遵循)参考图[\d、,，\s及原片]*[—\-–：:]*")
+
+# Cross-shot entity / vehicle / human / landmark leak guards
+_MOTO_CLAUSE_RE = re.compile(r"(?:机车|摩托车|重型机车|全盔|压弯|骑行手套)", re.IGNORECASE)
+_SHOT_HAS_MOTO_RE = re.compile(r"(?:机车|摩托|压弯)", re.IGNORECASE)
+
+_CAR_TRUCK_CLAUSE_RE = re.compile(
+    r"(?:SUV|轿车|卡车|半挂|皮卡|汽车(?:金属)?漆面|银白车身|长头卡车|long-nose\s+semi)",
+    re.IGNORECASE,
+)
+_SHOT_HAS_CAR_TRUCK_RE = re.compile(
+    r"(?:SUV|轿车|卡车|半挂|皮卡|汽车|车头|车载)",
+    re.IGNORECASE,
+)
+_GENERIC_TRAFFIC_CLAUSE_RE = re.compile(
+    r"(?:车辆靠右[^；;。\n]*|对向行驶[^；;。\n]*车辆|车辆沿公路[^；;。\n]*)",
+    re.IGNORECASE,
+)
+
+_SHOT_HAS_HUMAN_RE = re.compile(
+    r"(?:人物|男性|女性|男子|女子|男人|女人|发言|演说|访谈|骑手|车手|游客|情侣|行人|"
+    r"双手|单手|右手|左手|手指|指尖|手掌|手势|面部|脸部|头肩|眼神|双目|嘴唇|胡茬|"
+    r"身穿|身着|穿着|小丑|模特|男孩|女孩)",
+    re.IGNORECASE,
+)
+_HUMAN_LINE_PREFIX_RE = re.compile(
+    r"^(?:-\s*)?(?:人物身份|年龄[、/与]?性别|身高[、/与]?体型|面部与皮肤质感|服装[、/与]?配饰|人物动作能力|人物与道具)(?:[（(][^）)]*[）)])?\s*[：:]"
+)
+_HUMAN_WARDROBE_CLAUSE_RE = re.compile(
+    r"(?:发言者|演说手势|发言神态|非裔美国人|African-American|European-American|Caucasian|"
+    r"\d+\s*岁(?:欧美|美国|非裔)?(?:男|女)|身高\s*\d+\s*cm|鱼尾纹|抬头纹|胡茬|"
+    r"V领针织|针织(?:长袖)?衫|纯棉内搭|打底衫|针织棉面料|成人美码|休闲西装|精纺西装|圆领棉质T恤|小丑油彩|哑光油彩)",
+    re.IGNORECASE,
+)
+
+_ROAD_SPEED_PAINT_CLAUSE_RE = re.compile(r"(?:25\s*MPH|地面限速标字|路面喷字|道路喷字)", re.IGNORECASE)
+_SHOT_HAS_ROAD_PAINT_RE = re.compile(r"(?:25\s*MPH|限速|喷字|路面标识)", re.IGNORECASE)
+
+_FENCE_VILLA_CLAUSE_RE = re.compile(
+    r"(?:木质牧场|社区栅栏|美式木栅栏|白木栅栏|split-rail\s*fence|灰泥斜顶别墅|独栋别墅)",
+    re.IGNORECASE,
+)
+_SHOT_HAS_FENCE_VILLA_RE = re.compile(r"(?:栅栏|围栏|别墅|住宅|社区|庭院)", re.IGNORECASE)
+
+_DOCK_SIGN_CLAUSE_RE = re.compile(
+    r"(?:圆形(?:美式)?(?:铝合金|金属)?(?:码头)?(?:标牌|指示牌|信息牌)|LAKE\s+TAHOE|STAY\s+CLEAR\s+OF\s+DOCK)",
+    re.IGNORECASE,
+)
+_SHOT_HAS_DOCK_SIGN_RE = re.compile(r"(?:标牌|指示牌|信息牌|立牌|栈道|码头)", re.IGNORECASE)
+
+_NO_ENTITY_MONTAGE_ANCHOR_RE = re.compile(
+    r"(?:无商业实物带货商品|无实体商品|无实体商业产品)",
+    re.IGNORECASE,
+)
 
 
 def strip_global_schedule_noise(text: str, *, max_chars: int = 900) -> str:
@@ -452,23 +509,126 @@ def is_no_product_or_blackout_shot(text: str) -> bool:
     return bool(_NO_PRODUCT_OR_BLACKOUT_RE.search(text or ""))
 
 
-def filter_global_context_for_shot(global_context: str, *, shot_order: int, shot_text: str = "") -> str:
-    """Filter global context to prevent cross-shot character/packaging/prop leakage.
+_WARNING_SIGN_CLAUSE_RE = re.compile(r"(?:菱形(?:黄色|黑黄)?反光弯道警示牌|弯道警示(?:箭头)?牌)", re.IGNORECASE)
+_SHOT_HAS_WARNING_SIGN_RE = re.compile(r"(?:警示牌|箭头牌|反光牌|警示标志)", re.IGNORECASE)
 
-    1. Lines tagged with a specific shot range like `(镜头1)` or `（镜头2-4）` are kept ONLY
-       when `shot_order` falls within that range.
-    2. Packaging/box prop clauses (`黑盒内嵌黑EVA海绵槽`, `包装及辅助道具`) are dropped unless
-       `shot_text` actually mentions a box/packaging/unboxing, preventing boxes from appearing
-       on bicycles or in outdoor riding shots.
-    3. Remote-control clauses (`配套...遥控器`) are dropped unless `shot_text` mentions `遥控`.
+
+def _clause_shot_scope_allows(clause: str, shot_order: int, shot_text: str) -> bool:
+    """Return False when a clause explicitly targets other shot number(s) or opening-only speaker."""
+    matches = list(_INLINE_SHOT_REF_RE.finditer(clause))
+    if matches:
+        allowed: set[int] = set()
+        for m in matches:
+            s0 = int(m.group(1))
+            s1 = int(m.group(2) or s0)
+            lo, hi = (s0, s1) if s0 <= s1 else (s1, s0)
+            allowed.update(range(lo, hi + 1))
+        if shot_order not in allowed:
+            return False
+    if shot_order > 1 and _OPENING_ONLY_SUBJECT_RE.search(clause):
+        if not re.search(r"(?:发言|演说|访谈)", shot_text or ""):
+            return False
+    return True
+
+
+def _filter_subitems_in_clause(
+    clause: str,
+    *,
+    shot_order: int,
+    shot_text: str,
+    shot_has_box: bool,
+    shot_has_remote: bool,
+    shot_has_moto: bool,
+    shot_has_car: bool,
+    shot_has_human: bool,
+    shot_has_road_paint: bool,
+    shot_has_fence_villa: bool,
+    shot_has_dock_sign: bool,
+    shot_has_warning_sign: bool,
+) -> str:
+    c = clause.strip(" ；;，,")
+    if not c:
+        return ""
+    if not _clause_shot_scope_allows(c, shot_order, shot_text):
+        return ""
+    if _NO_ENTITY_MONTAGE_ANCHOR_RE.search(c):
+        return ""
+    if not shot_has_remote and _REMOTE_CLAUSE_RE.search(c):
+        c = _REMOTE_CLAUSE_RE.sub("", c).strip(" ；;，,")
+    if not shot_has_box and _PACKAGING_PROP_RE.search(c):
+        return ""
+    if not shot_has_dock_sign and _DOCK_SIGN_CLAUSE_RE.search(c):
+        return ""
+
+    # Strip enumeration sub-items (`、` or `与`) that reference absent vehicles, fences, road text, or clothing
+    def _subitem_forbidden(sub: str) -> bool:
+        if not _clause_shot_scope_allows(sub, shot_order, shot_text):
+            return True
+        if not shot_has_moto and _MOTO_CLAUSE_RE.search(sub):
+            return True
+        if not shot_has_car and _CAR_TRUCK_CLAUSE_RE.search(sub):
+            return True
+        if not (shot_has_car or shot_has_moto) and _GENERIC_TRAFFIC_CLAUSE_RE.search(sub):
+            return True
+        if not shot_has_human and _HUMAN_WARDROBE_CLAUSE_RE.search(sub):
+            return True
+        if not shot_has_road_paint and _ROAD_SPEED_PAINT_CLAUSE_RE.search(sub):
+            return True
+        if not shot_has_fence_villa and _FENCE_VILLA_CLAUSE_RE.search(sub):
+            return True
+        if not shot_has_warning_sign and _WARNING_SIGN_CLAUSE_RE.search(sub):
+            return True
+        if not shot_has_dock_sign and _DOCK_SIGN_CLAUSE_RE.search(sub):
+            return True
+        return False
+
+    if _subitem_forbidden(c):
+        # Attempt fine-grained split on enumeration `、` or conjunction `与` when mixed items share one clause
+        if "、" in c or "与" in c:
+            # First split by `、`
+            parts = [p.strip() for p in c.split("、") if p.strip()]
+            rebuilt_parts: list[str] = []
+            for p in parts:
+                if _subitem_forbidden(p) and "与" in p:
+                    sub_ands = [sp.strip() for sp in p.split("与") if sp.strip() and not _subitem_forbidden(sp)]
+                    if sub_ands:
+                        rebuilt_parts.append("与".join(sub_ands))
+                elif not _subitem_forbidden(p):
+                    rebuilt_parts.append(p)
+            c = "、".join(rebuilt_parts).strip(" 、与，,；;")
+            if not c or _subitem_forbidden(c):
+                return ""
+        else:
+            return ""
+    return c
+
+
+def filter_global_context_for_shot(global_context: str, *, shot_order: int, shot_text: str = "") -> str:
+    """Filter global context to prevent cross-shot character/vehicle/packaging/prop leakage.
+
+    1. Clauses tagged with a specific shot range like `(镜头1)`, `（镜头2-4）`, `镜2–6`, `#9`,
+       or `开场发言者` are kept ONLY when `shot_order` falls within that scope.
+    2. Packaging/box prop clauses & remote-control clauses are dropped unless `shot_text` mentions them.
+    3. Cross-shot secondary subjects (motorcycles, cars/SUVs/trucks, human anatomy/wardrobe on
+       human-free scenery shots, `"25 MPH"` road paint, ranch fences/villas, dock signs) are
+       kept ONLY on shots whose own `shot_text` actually includes those subjects.
     """
     if is_no_product_or_blackout_shot(shot_text):
         return ""
     raw = (global_context or "").strip()
     if not raw:
         return ""
-    shot_has_box = bool(_SHOT_MENTIONS_BOX_RE.search(shot_text or ""))
-    shot_has_remote = "遥控" in (shot_text or "")
+    st = shot_text or ""
+    shot_has_box = bool(_SHOT_MENTIONS_BOX_RE.search(st))
+    shot_has_remote = "遥控" in st
+    shot_has_moto = bool(_SHOT_HAS_MOTO_RE.search(st))
+    shot_has_car = bool(_SHOT_HAS_CAR_TRUCK_RE.search(st))
+    shot_has_human = bool(_SHOT_HAS_HUMAN_RE.search(st))
+    shot_has_road_paint = bool(_SHOT_HAS_ROAD_PAINT_RE.search(st))
+    shot_has_fence_villa = bool(_SHOT_HAS_FENCE_VILLA_RE.search(st))
+    shot_has_dock_sign = bool(_SHOT_HAS_DOCK_SIGN_RE.search(st))
+    shot_has_warning_sign = bool(_SHOT_HAS_WARNING_SIGN_RE.search(st))
+
     kept: list[str] = []
     for line in raw.splitlines():
         stripped = line.strip()
@@ -480,18 +640,65 @@ def filter_global_context_for_shot(global_context: str, *, shot_order: int, shot
             end_s = int(m_scope.group(2) or start_s)
             if not (start_s <= shot_order <= end_s):
                 continue
+        if not shot_has_human and _HUMAN_LINE_PREFIX_RE.match(stripped):
+            continue
         cleaned = _REF_IMAGE_CALLOUT_RE.sub("", stripped).strip()
-        if not shot_has_remote and _REMOTE_CLAUSE_RE.search(cleaned):
-            cleaned = _REMOTE_CLAUSE_RE.sub("", cleaned).strip(" ；;，,")
-        if not shot_has_box and _PACKAGING_PROP_RE.search(cleaned):
-            # Split by semicolon to keep non-packaging props (e.g. bicycle) while dropping box clauses
-            prefix_match = re.match(r"^([^：:]+[：:])\s*(.*)$", cleaned)
-            prefix = prefix_match.group(1) if prefix_match else ""
-            body = prefix_match.group(2) if prefix_match else cleaned
-            kept_clauses = [c.strip() for c in re.split(r"[；;]+", body) if c.strip() and not _PACKAGING_PROP_RE.search(c)]
-            if not kept_clauses:
+        if _NO_ENTITY_MONTAGE_ANCHOR_RE.search(cleaned):
+            continue
+
+        prefix_match = re.match(r"^([^：:\n]{1,28}[：:])\s*(.*)$", cleaned)
+        prefix = prefix_match.group(1) if prefix_match else ""
+        body = prefix_match.group(2) if prefix_match else cleaned
+        if prefix and not shot_has_box and _PACKAGING_PROP_RE.search(prefix):
+            prefix = ""
+
+        # Split body by `;`/`；`, and also split comma-separated multi-shot clauses (e.g. `开场...，镜头9...` or `，机车...`)
+        raw_clauses: list[str] = []
+        for semi in re.split(r"[；;]+", body):
+            semi = semi.strip()
+            if not semi:
                 continue
-            cleaned = f"{prefix}{'；'.join(kept_clauses)}" if prefix and not _PACKAGING_PROP_RE.search(prefix) else "；".join(kept_clauses)
-        if cleaned:
-            kept.append(cleaned)
+            sub_commas = re.split(
+                r"[，,]\s*(?=(?:镜头\s*\d+|镜\s*\d+|#\d+|开场(?:发言者|男性|女性|人物)|机车(?:沿|手)|车辆靠右))",
+                semi,
+            )
+            raw_clauses.extend(sc.strip() for sc in sub_commas if sc.strip())
+
+        kept_clauses: list[str] = []
+        for cl in raw_clauses:
+            fc = _filter_subitems_in_clause(
+                cl,
+                shot_order=shot_order,
+                shot_text=st,
+                shot_has_box=shot_has_box,
+                shot_has_remote=shot_has_remote,
+                shot_has_moto=shot_has_moto,
+                shot_has_car=shot_has_car,
+                shot_has_human=shot_has_human,
+                shot_has_road_paint=shot_has_road_paint,
+                shot_has_fence_villa=shot_has_fence_villa,
+                shot_has_dock_sign=shot_has_dock_sign,
+                shot_has_warning_sign=shot_has_warning_sign,
+            )
+            if fc:
+                kept_clauses.append(fc)
+
+        if not kept_clauses:
+            continue
+        rebuilt = f"{prefix}{'；'.join(kept_clauses)}" if prefix else "；".join(kept_clauses)
+        if rebuilt.strip(" ：:;；"):
+            kept.append(rebuilt.strip())
     return "\n".join(kept).strip()
+
+
+_GLOBAL_CTX_MARKER = "\n全局一致设定："
+
+
+def refilter_embedded_global_context(visual_prompt: str, *, shot_order: int) -> str:
+    """Re-apply `filter_global_context_for_shot` to an already-assembled `visual_prompt`."""
+    raw = (visual_prompt or "").strip()
+    if not raw or _GLOBAL_CTX_MARKER not in raw:
+        return raw
+    base_shot, global_part = raw.split(_GLOBAL_CTX_MARKER, 1)
+    filtered = filter_global_context_for_shot(global_part, shot_order=int(shot_order or 1), shot_text=base_shot)
+    return f"{base_shot.strip()}{_GLOBAL_CTX_MARKER}{filtered}".strip() if filtered else base_shot.strip()

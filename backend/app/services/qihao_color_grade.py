@@ -19,28 +19,67 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-# Strip trailing in-shot transition instructions that trick MiniMax H3 into rendering half-black / muddy clips;
-# real smooth optical dissolves are applied deterministically by FFmpeg `xfade` at assembly time instead.
+# Strip leading & trailing in-shot fade/blur/blackout transition instructions that trick MiniMax H3
+# into rendering dark/muddy frames; real smooth optical dissolves are applied deterministically by FFmpeg `xfade`.
+_LEADING_FADE_IN_SPOILER_RE = re.compile(
+    r"(?:(?<=[：:\n])|(?<=^))\s*"
+    r"(?:\d+(?:\.\d+)?\s*(?:秒|s)(?:\s*[-–—~至到]\s*\d+(?:\.\d+)?\s*(?:秒|s))?\s*[，,：:\s]*)?"
+    r"(?:画面)?"
+    r"(?:由暗(?:场)?|从纯?黑(?:场)?|黑场|暗场|暗调|柔和|轻微|模糊)?"
+    r"(?:迅速|快速|缓慢|自然|逐渐|平滑)?"
+    r"(?:渐亮显影出|显影出|淡入显影出|淡入|转亮展现|叠化接入|模糊过渡进入|模糊转场接入|模糊切入)",
+    re.IGNORECASE,
+)
+
 _IN_SHOT_TRANSITION_SPOILER_RE = re.compile(
     r"[；;。，,\s]*"
-    r"(?:\d+(?:\.\d+)?\s*(?:秒|s)\s*[-–—~至到]\s*\d+(?:\.\d+)?\s*(?:秒|s)\s*[，,：:\s]*)?"
+    r"(?:\d+(?:\.\d+)?\s*(?:秒|s)(?:\s*[-–—~至到]\s*\d+(?:\.\d+)?\s*(?:秒|s))?\s*[，,：:\s]*)?"
     r"(?:随后|接着|最后|画面末尾|镜头末尾)?"
-    r"(?:画面)?(?:自然|缓慢|迅速|逐渐)?"
-    r"(?:通过)?"
+    r"(?:[^。；;\n]{0,18}的同时)?"
+    r"(?:画面(?:亮度)?)?(?:经|通过)?"
+    r"(?:自然|缓慢|迅速|快速|逐渐|流畅|平稳|瞬间|顺滑|轻微)?"
+    r"(?:衔接)?"
     r"(?:压暗并?|变暗并?)?"
-    r"(?:淡出至纯?黑|渐隐至纯?黑|黑场过渡|闪黑过渡|闪白过渡|模糊转场|虚焦转场|叠化转场|溶入下一镜)"
+    r"(?:"
+    r"淡出至纯?黑|渐隐至纯?黑|沉入纯?黑场?|黑场过渡|暗场过渡|暗过渡|闪黑过渡|闪白过渡|"
+    r"模糊转场|模糊过渡|虚焦转场|叠化转场|平稳叠化转入|"
+    r"(?:快速|瞬间|流畅|自然)?(?:黑场|压暗)(?:过渡|切入|切换|切至)"
+    r")"
     r"[^。；;\n]*",
     re.IGNORECASE,
 )
 
+_SHOT_HAS_MOTOR_VEHICLE_RE = re.compile(
+    r"(?:SUV|轿车|卡车|半挂|皮卡|汽车|摩托车|机车|车头|车载)",
+    re.IGNORECASE,
+)
+_FALSE_TRAFFIC_SIGHTLINE_RE = re.compile(r"在车流视(?:距|角|野)中")
+
 
 def sanitize_qihao_transition_spoilers(text: str) -> str:
-    """Remove trailing artificial fade-to-black / blur-transition instructions from H3 shot text."""
+    """Remove leading/trailing artificial fade-to-black / blur-transition & false traffic cues from H3 shot text."""
     raw = (text or "").strip()
     if not raw:
         return ""
-    cleaned = _IN_SHOT_TRANSITION_SPOILER_RE.sub("", raw).strip(" ；;，,")
-    return cleaned if len(cleaned) >= 6 else raw
+    from app.services.resilience import _GLOBAL_CTX_MARKER, is_no_product_or_blackout_shot
+    if is_no_product_or_blackout_shot(raw):
+        return raw
+
+    if _GLOBAL_CTX_MARKER in raw:
+        base_part, global_part = raw.split(_GLOBAL_CTX_MARKER, 1)
+    else:
+        base_part, global_part = raw, None
+
+    cleaned = _LEADING_FADE_IN_SPOILER_RE.sub("展现", base_part)
+    cleaned = _IN_SHOT_TRANSITION_SPOILER_RE.sub("", cleaned).strip(" ；;，,")
+    if not _SHOT_HAS_MOTOR_VEHICLE_RE.search(cleaned):
+        cleaned = _FALSE_TRAFFIC_SIGHTLINE_RE.sub("在推进视野中", cleaned)
+    if len(cleaned) < 6:
+        cleaned = base_part.strip()
+
+    if global_part is not None:
+        return f"{cleaned}{_GLOBAL_CTX_MARKER}{global_part}".strip()
+    return cleaned
 
 
 def _sample_video_frames_bgr(
