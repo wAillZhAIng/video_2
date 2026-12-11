@@ -38,7 +38,11 @@ def _split_long_monologue(text: str, max_chars: int = 320) -> list[str]:
             cur = cand
     if cur:
         chunks.append(cur)
-    return chunks
+    # Never leave an ultra-short orphan tail chunk (<32 chars) that can produce <4 HiFT vocoder frames (conv1d kernel=4)
+    while len(chunks) >= 2 and len(re.sub(r"[^A-Za-z0-9\u4e00-\u9fff]+", "", chunks[-1])) < 18:
+        tail = chunks.pop()
+        chunks[-1] = f"{chunks[-1]} {tail}".strip()
+    return [c for c in chunks if re.search(r"[A-Za-z0-9\u4e00-\u9fff]", c)]
 
 
 def main() -> int:
