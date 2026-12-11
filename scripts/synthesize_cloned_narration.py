@@ -98,6 +98,31 @@ def main() -> int:
         model = AutoModel(model_dir=str(model_dir), load_trt=False, load_vllm=False, fp16=False)
 
     sr = int(model.sample_rate)
+    alnum_total = len(re.sub(r"[^A-Za-z0-9\u4e00-\u9fff]+", "", target_text))
+    if alnum_total < 12:
+        # Instrumental / music-only reference video where ASR picked up a 1-2 word artifact (e.g. "Join us."):
+        # emit a clean silent narration track so assembly preserves full continuous ACE-Step 1.5 BGM without crashing HiFT conv1d.
+        waveform = np.zeros(int(0.6 * sr), dtype=np.float32)
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(out_wav), waveform, sr, format="WAV", subtype="PCM_16")
+        print(
+            json.dumps(
+                {
+                    "status": "succeeded",
+                    "skipped_reason": "utterance_too_short_instrumental",
+                    "output_path": str(out_wav),
+                    "sample_rate": sr,
+                    "duration_seconds": 0.6,
+                    "chunks": 0,
+                    "device": device,
+                    "elapsed_seconds": round(time.monotonic() - t0, 3),
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+        return 0
+
     chunks = _split_long_monologue(target_text, max_chars=320)
     pause_samples = np.zeros(int(0.18 * sr), dtype=np.float32)
     segments_audio: list[np.ndarray] = []
@@ -108,42 +133,57 @@ def main() -> int:
         else f"You are a helpful assistant.<|endofprompt|>{prompt_text}"
     )
 
+    def _run_chunk(chunk_text: str, spd: float) -> list[np.ndarray]:
+        if mode == "zero_shot" and prompt_text:
+            gen = model.inference_zero_shot(
+                chunk_text,
+                effective_prompt,
+                str(ref_wav),
+                stream=False,
+                speed=spd,
+                text_frontend=False,
+            )
+        else:
+            eff_text = (
+                chunk_text
+                if "<|endofprompt|>" in chunk_text
+                else f"You are a helpful assistant.<|endofprompt|>{chunk_text}"
+            )
+            gen = model.inference_cross_lingual(
+                eff_text,
+                str(ref_wav),
+                stream=False,
+                speed=spd,
+                text_frontend=False,
+            )
+        parts: list[np.ndarray] = []
+        for res in gen:
+            arr = res["tts_speech"].detach().float().cpu().numpy()
+            if arr.ndim == 2 and arr.shape[0] >= 1:
+                parts.append(arr[0])
+        return parts
+
     with torch.inference_mode(), contextlib.redirect_stdout(sys.stderr):
         for idx, chunk in enumerate(chunks):
-            if mode == "zero_shot" and prompt_text:
-                gen = model.inference_zero_shot(
-                    chunk,
-                    effective_prompt,
-                    str(ref_wav),
-                    stream=False,
-                    speed=speed,
-                    text_frontend=False,
-                )
-            else:
-                eff_text = (
-                    chunk
-                    if "<|endofprompt|>" in chunk
-                    else f"You are a helpful assistant.<|endofprompt|>{chunk}"
-                )
-                gen = model.inference_cross_lingual(
-                    eff_text,
-                    str(ref_wav),
-                    stream=False,
-                    speed=speed,
-                    text_frontend=False,
-                )
-            chunk_parts: list[np.ndarray] = []
-            for res in gen:
-                arr = res["tts_speech"].detach().float().cpu().numpy()
-                if arr.ndim == 2 and arr.shape[0] >= 1:
-                    chunk_parts.append(arr[0])
+            try:
+                chunk_parts = _run_chunk(chunk, speed)
+            except RuntimeError as exc:
+                if "Kernel size" not in str(exc):
+                    raise
+                # Retry slower to ensure >=4 vocoder frames; if still too short, skip gracefully
+                try:
+                    chunk_parts = _run_chunk(chunk, max(0.75, speed * 0.78))
+                except RuntimeError as exc2:
+                    if "Kernel size" not in str(exc2):
+                        raise
+                    chunk_parts = []
             if chunk_parts:
                 if segments_audio:
                     segments_audio.append(pause_samples)
                 segments_audio.append(np.concatenate(chunk_parts))
 
     if not segments_audio:
-        raise RuntimeError("CosyVoice3 returned empty audio")
+        segments_audio = [np.zeros(int(0.6 * sr), dtype=np.float32)]
 
     waveform = np.concatenate(segments_audio).astype(np.float32)
 
