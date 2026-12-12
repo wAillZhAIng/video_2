@@ -56,6 +56,23 @@ def test_bad_turn_preserves_previous_scripts(tmp_path: Path, entries):
     assert target.read_text() == "original"
 
 
+def test_preserve_only_role_labels_in_cached_photo_names():
+    cached = Path("ref_img_02.png")
+    assert bridge._image_role_filename(cached, "private_掌心比例.jpg") == "ref_img_02_掌心比例.png"
+    assert bridge._image_role_filename(cached, "plain.jpg") == cached.name
+
+
+def test_qa_frame_orders_use_real_shot_durations():
+    with patch.object(bridge.httpx, "Client") as client:
+        response = client.return_value.__enter__.return_value.get.return_value
+        response.raise_for_status.return_value.json.side_effect = [
+            {"batches": [{"items": [{"id": "item", "project_id": "project"}]}]},
+            [{"order": n, "duration_seconds": seconds} for n, seconds in enumerate([3,3,5,3,4], 1)],
+        ] * 2
+        assert bridge._qa_timeline("item", 18) == [1,1,2,2,3,3,3,4,4,5,5,5]
+        assert bridge._qa_timeline("item", 7) == []
+
+
 def test_failed_turn_reports_model_error_without_overwriting(tmp_path: Path):
     target = tmp_path / "scripts.json"
     target.write_text("original")

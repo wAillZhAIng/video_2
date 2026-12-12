@@ -8,6 +8,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.db import get_db
@@ -228,7 +229,14 @@ def bridge_item_product_ref_sheet(item_id: str, request: Request, session: Sessi
 
     media_root = request.app.state.settings.media_root
     imgs: list[Image.Image] = []
-    for pid in (rec.product_image_ids_json or [])[:3]:
+    from app.services.product_scale import role
+    frozen = session.scalar(select(m.ProjectProductBinding).where(
+        m.ProjectProductBinding.project_id == item.project_id,
+        m.ProjectProductBinding.product_id == rec.product_id)) if item.project_id else None
+    photos = (frozen.snapshot_json or {}).get("images", []) if frozen else []
+    priority = {"palm": 0, "dimensions": 1, "identity": 2, "group": 3}
+    ordered = sorted(photos, key=lambda im: priority.get(role(im), 4))
+    for pid in ([i["id"] for i in ordered] or rec.product_image_ids_json or [])[:3]:
         pimg = session.get(m.ProductImage, pid)
         if not pimg:
             continue

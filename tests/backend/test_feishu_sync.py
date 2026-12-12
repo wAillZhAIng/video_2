@@ -578,10 +578,18 @@ def test_parser_extracts_action_reference_flags():
     assert all("动作参考" not in s["visual_prompt"] for s in parsed["shots"])
 
 
+def test_combined_mode_respects_explicit_action_tags(client):
+    rec_id, _ = _make_action_record(client, "combined_tagged", _ACTION_SHOT_SCRIPT_TAGGED)
+    pid = _run_action_batch(client, rec_id, "combined")
+    cfg, shots = _shot_overrides(client, pid)
+    assert not cfg["reference_video_defaults"]
+    assert [len(cfg["shot_reference_video_overrides"][s.id]) for s in shots] == [0, 0, 1]
+
+
 def test_combined_mode_binds_full_reference_video_as_project_default(client):
     from app.services.motion_references import resolve_motion_references  # noqa: F401
 
-    rec_id, rv_id = _make_action_record(client, "combined", _ACTION_SHOT_SCRIPT_TAGGED)
+    rec_id, rv_id = _make_action_record(client, "combined", _ACTION_SHOT_SCRIPT_UNTAGGED)
     pid = _run_action_batch(client, rec_id, "combined")
     cfg, shots = _shot_overrides(client, pid)
     defaults = cfg.get("reference_video_defaults") or []

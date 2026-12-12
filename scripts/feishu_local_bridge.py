@@ -1352,7 +1352,10 @@ def video2_post(
                 for field_name, file_path, mime in file_specs:
                     fh = file_path.open("rb")
                     opened_handles.append(fh)
-                    multipart_files.append((field_name, (file_path.name, fh, mime)))
+                    remote_name = file_path.name
+                    if field_name == "images":
+                        remote_name = (data or {}).get(f"upload_name_{file_path.name}", remote_name)
+                    multipart_files.append((field_name, (remote_name, fh, mime)))
             return httpx.post(url, json=json_body, data=data, files=multipart_files, timeout=timeout)
         except (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError, httpx.WriteError, httpx.TimeoutException) as exc:
             last_exc = exc
@@ -1576,6 +1579,8 @@ def process_sync_job(claimed: dict[str, Any]) -> None:
                         "task_name": task_name,
                         "local_video_path": str(video_local) if video_local else "",
                         "local_image_paths_json": json.dumps([str(p) for p in image_locals], ensure_ascii=False),
+                        **{f"upload_name_{p.name}": _image_role_filename(p, att["name"])
+                           for p, att in zip(image_locals, image_atts)},
                     },
                     file_specs=file_specs,
                     timeout=300.0,
@@ -2188,16 +2193,16 @@ def _extract_qa_contact_sheet(video_path: Path, out_jpg: Path) -> bool:
     if not ffmpeg_bin or not video_path.is_file():
         return False
     duration = _probe_video_duration_seconds(video_path)
-    # Sample 6 evenly distributed frames across the FULL video duration (including the final 2 seconds)
+    # Twelve uniformly spaced frames. Keep timestamps aligned with _qa_timeline.
     if duration > 1.5:
-        fps_expr = f"fps={6.0 / max(duration - 0.6, 1.0):.5f}"
+        fps_expr = f"fps={12.0 / duration:.8f}"
     else:
         fps_expr = "fps=1/3"
     try:
         proc = subprocess.run(
             [
                 ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-i", str(video_path),
-                "-vf", f"{fps_expr},scale=360:-1,tile=3x2",
+                "-vf", f"{fps_expr},scale=320:-1,tile=4x3",
                 "-frames:v", "1", "-q:v", "4", str(out_jpg),
             ],
             env=build_tool_env(),
@@ -2222,6 +2227,31 @@ def _fetch_product_ref_sheet_b64(item_id: str) -> str | None:
     return None
 
 
+def _image_role_filename(path: Path, attachment_name: str) -> str:
+    # Preserve useful role labels through generic local cache names, without
+    # forwarding user paths or arbitrary attachment names.
+    match = re.search(r"掌心比例|手掌对比|掌心尺寸|palm[_ -]?scale|尺寸|大小对比|比例图|dimension|size[_ -]?chart|开裂效果|已形变|裂纹初期|形变中|完好组合|全家福|组合图", attachment_name, re.I)
+    return f"{path.stem}_{match[0]}{path.suffix}" if match else path.name
+
+
+def _qa_timeline(item_id: str, duration: float) -> list[int]:
+    """Map sampled frames to actual storyboard orders, never treating a frame as a shot."""
+    try:
+        with httpx.Client(base_url=VIDEO2_API_URL, timeout=12) as client:
+            batches = client.get("/api/feishu/status").raise_for_status().json()["batches"]
+            project = next(i["project_id"] for b in batches for i in b["items"] if i["id"] == item_id)
+            shots = client.get(f"/api/projects/{project}/shots").raise_for_status().json()
+        end, spans = 0.0, []
+        for shot in sorted(shots, key=lambda row: row["order"]):
+            end += float(shot["duration_seconds"])
+            spans.append((end, int(shot["order"])))
+        if duration <= 1.5 or abs(duration-end) > max(0.6, duration*0.05):
+            return []
+        return [next(order for limit,order in spans if limit > (i+0.5)*end/12) for i in range(12)]
+    except (httpx.HTTPError, KeyError, TypeError, ValueError, StopIteration):
+        return []
+
+
 def _run_one_vlm_qa(task: dict[str, Any]) -> None:
     cfg = _load_vlm_qa_config()
     item_id = task["queue_item_id"]
@@ -2241,6 +2271,7 @@ def _run_one_vlm_qa(task: dict[str, Any]) -> None:
                 return
             img_b64 = base64.b64encode(sheet.read_bytes()).decode("ascii")
             prod_ref_b64 = _fetch_product_ref_sheet_b64(item_id)
+            timeline = _qa_timeline(item_id, _probe_video_duration_seconds(video_path))
             headers = {"Content-Type": "application/json"}
             if cfg["api_key"]:
                 headers["Authorization"] = f"Bearer {cfg['api_key']}"
@@ -2251,7 +2282,12 @@ def _run_one_vlm_qa(task: dict[str, Any]) -> None:
                         "text": (
                             "Image 1 shows the authentic ground-truth product reference photo(s). "
                             "Any novelty/unusual product shape, color, or hollow handle in Image 1 is INTENTIONAL design, NOT a defect. "
-                            "Image 2 is a 3x2 chronological video frame grid (covering start through final 2 seconds). "
+                            "Image 2 is a 4x3 chronological video frame grid, read left to right by row. "
+                            f"Corresponding storyboard shot numbers: {timeline}. Return shot numbers, not frame numbers. "
+                            "Check product_scale_mismatch against a visible reference palm or fingers at the same depth. "
+                            "Compare the ratio of one intact unit to the hand, not the frame. Fail only a clear large "
+                            "discrepancy in comparable views. Ignore zoom, perspective, intentional compression and "
+                            "packaging. For a scale failure include product_scale_mismatch and exact affected shots. "
                             "Inspect Image 2 against Image 1 for SEVERE AI defects ONLY: "
                             "1) product_appearance_mismatch (product morphs into a clearly different shape/type than Image 1), "
                             "2) product_geometry_broken or floating_product_sticker (melted product or oversized photo pasted in mid-air), "
@@ -2313,9 +2349,16 @@ def _run_one_vlm_qa(task: dict[str, Any]) -> None:
                 m = re.search(r"\{[\s\S]*\}", content)
                 if m:
                     verdict = json.loads(m.group(0))
-                    qa_status = "passed" if verdict.get("passed", True) else "failed"
+                    if not isinstance(verdict.get("passed"), bool):
+                        raise ValueError("missing QA verdict")
+                    qa_status = "passed" if verdict["passed"] else "failed"
                     reason = str(verdict.get("reason") or "")[:300]
                     failed_orders = [int(x) for x in (verdict.get("failed_shot_orders") or []) if str(x).isdigit()]
+                    if timeline:
+                        failed_orders = sorted(set(failed_orders).intersection(timeline))
+                    if qa_status == "failed" and "product_scale_mismatch" in reason and (not timeline or not failed_orders):
+                        qa_status = "needs_review"
+                        failed_orders = []
                     log(f"Async VLM QA for {item_id} -> {qa_status} in {time.monotonic() - t_start:.2f}s (failed_shots={failed_orders}, reason={reason[:120]})")
                 else:
                     log(f"Async VLM QA non-JSON response for {item_id} in {time.monotonic() - t_start:.2f}s (fail-open)")

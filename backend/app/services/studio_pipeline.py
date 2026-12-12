@@ -1009,6 +1009,30 @@ async def _video(app, session, settings, run, entry, dispatch):
                 ]
                 if ref_paths:
                     video_abs = safe_media_path(settings.media_root, video.relative_path, must_exist=True)
+                    from app.services.product_scale import hand_shot, role
+                    if not is_static and hand_shot(shot.visual_prompt or ''):
+                        palms = [r for r in shot_references(session, settings, shot, include_image_notes=True)
+                                 if role(r) == 'palm' and r.get('absolute_path')]
+                        if len(palms) == 1:
+                            from app.services.palm_scale import inspect_palm_scale
+                            try:
+                                report = await asyncio.to_thread(inspect_palm_scale, video_abs, palms[0]['absolute_path'])
+                            except Exception as exc:
+                                report = {'checked':False, 'reason':type(exc).__name__}
+                            video.metadata_json = {**video.metadata_json, 'palm_scale_check':report}
+                            if report.get('checked') and not report['passed']:
+                                tries = int(entry.get('scale_retry_count', 0))
+                                session.add(m.AuditEvent(object_type='shot', object_id=shot.id,
+                                    action='palm_scale_retry' if not tries else 'palm_scale_review',
+                                    details_json={'video_id':video.id, 'report':report}))
+                                if not tries:
+                                    video.review_status = 'rejected'
+                                    video.review_reason = '产品与掌宽比例偏离参考图，保留原片并换种重生成'
+                                    entry.pop('seed', None)
+                                    entry.update(scale_retry_count=1, status='pending', child_id=None,
+                                                 video_id=None, error=None, code=None)
+                                    return
+                                video.review_reason = '重试后掌宽比例仍有偏差，需成片复核'
                     physics_report = await asyncio.to_thread(
                         inspect_intact_shot_physics,
                         video_abs,

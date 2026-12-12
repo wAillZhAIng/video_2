@@ -532,7 +532,7 @@ def _classify_product_image_role(item: Mapping[str, Any]) -> str:
         return "packaging"
     if _GROUP_IMAGE_HINT_RE.search(combined):
         return "group"
-    if purpose in {"front", "side", "back", "detail", "size"} or _SINGLE_IMAGE_HINT_RE.search(combined):
+    if purpose in {"front", "side", "back", "detail", "size", "dimensions"} or _SINGLE_IMAGE_HINT_RE.search(combined):
         return "single"
     return "generic"
 
@@ -560,6 +560,12 @@ def select_product_images_for_shot(
     packaging_stage = str(state.get("packaging_stage") or "bare")
     decoupled = should_decouple_product_shape(state)
     already_deformed = state.get("state_before") in DEFORMED_STATES
+    from app.services.product_scale import select_with_scale
+    local = f"{strip_global_context_block(visual_prompt)} {strip_global_context_block(action)}"
+    if len({im.get("product_id") for im in images}) <= 1:
+        scaled = select_with_scale(images, state, local, max_images)
+        if scaled:
+            return scaled
 
     ranked: list[tuple[int, int, int, str, dict[str, Any], str]] = []
     for pos, img in enumerate(images):
@@ -841,6 +847,16 @@ def build_product_definition_line(
     product_name = str(source.get("product_name") or "")
     purpose = str(source.get("purpose") or "other")
     visible_json = json.dumps(source.get("visible_state", {}), ensure_ascii=False)
+    from app.services.product_scale import role
+    scale_role = role(source)
+    if scale_role in {"palm", "dimensions", "sheet"}:
+        evidence = ("Match the object's length and width relative to the adult palm and fingers. "
+                    "Keep it within the palm with visible margins, as photographed."
+                    if scale_role == "palm" else
+                    "Use the indicated dimensions for one unit, ignoring diagram layout, labels and arrows.")
+        return (f"<Picture {picture_index}> defines only product {product_id} ({product_name}), "
+                f"purpose physical scale. {evidence} Use the script for pose, count, setting and deformation. "
+                f"Keep the same scale during camera movement. Declared visibility: {visible_json}")
 
     if should_decouple_product_shape(shot_state):
         before = str((shot_state or {}).get("state_before") or "deforming")
@@ -851,7 +867,7 @@ def build_product_definition_line(
                 f"follow <Video 1>{anchor_clause} for the exact hand-compression mechanics, physical deformation, "
                 f"shell-cracking/peeling behavior, and timing, while preserving this product's true color palette "
                 f"and proportions from <Picture {picture_index}> "
-                f"(do not copy <Video 1>'s background or plastic table sheet)"
+                f"(never copy <Video 1>'s background or plastic table sheet)"
             )
         elif has_video_reference:
             motion_guide = (

@@ -167,7 +167,7 @@ def generation_inputs(session, shot, settings, *, allow_no_visual_references=Fal
     from app.core.paths import safe_media_path
     bundle=shot_bundle(session,shot.id)
     from app.services.product_library import shot_references,shot_product_snapshot
-    product_references=shot_references(session,settings,shot)
+    product_references=shot_references(session,settings,shot,include_image_notes=True)
     product_only=not bundle['participants'] and bool(product_references)
     from app.services.identity_references import actor_references,reference_manifest,actor_visual_description,english_position,english_action
     from app.services.cinematic_quality import production_context
@@ -222,7 +222,7 @@ def generation_inputs(session, shot, settings, *, allow_no_visual_references=Fal
         or production.get('motion_references')
         or production.get('reference_video_overrides')
     )
-    if product_references and not all(
+    if product_references and not production.get('feishu_image_map') and not all(
         bool((r.get('visible_state') or {}).get('reference_selection_confirmed'))
         for r in product_references
     ):
@@ -249,7 +249,20 @@ def generation_inputs(session, shot, settings, *, allow_no_visual_references=Fal
         and not static_product_shot
         and is_intact_non_deforming_shot(shot.visual_prompt or '', shot.action or '', shot_state=shot_product_state)
     )
+    from app.services.product_scale import hand_shot, remap_source_numbers, role, scale_line, tabletop, tabletop_text
+    table_display = product_only and tabletop(shot.visual_prompt or '') and not hand_shot(shot.action or '')
+    palm_display = (product_only and not table_display and hand_shot(shot.visual_prompt or '')
+                    and any(role(r) == 'palm' for r in product_references)
+                    and len({r['product_id'] for r in product_references}) == 1)
+    if palm_display and production.get('feishu_image_map') and not any(
+            (r.get('visible_state') or {}).get('reference_selection_confirmed') for r in product_references):
+        # Frozen library iteration follows upload dates. Re-establish actual slot priority.
+        product_references.sort(key=lambda r: role(r) != 'palm')
     for source in product_references:
+        scale_role = role(source)
+        source = {k:v for k,v in source.items() if k != 'image_notes'}
+        if scale_role in {'palm','dimensions','sheet'}:
+            source['scale_role'] = scale_role
         reference={**source,'asset_id':source['id'],'asset_type':'product_image','role':'product','picture_index':len(references)+1}
         references.append(reference)
         definitions.append(
@@ -263,7 +276,19 @@ def generation_inputs(session, shot, settings, *, allow_no_visual_references=Fal
                 action_only_video=has_single_action_ref,
             )
         )
-        if decouple_shape:
+        if table_display:
+            label = "relative dimensions only, omit diagram graphics" if source.get("scale_role") else "color, markings and appearance only"
+            definitions[-1] = (f"<Picture {len(references)}> defines only product {source['product_id']} "
+                               f"({source['product_name']}), purpose {label}. The script specifies the number of units and their individual states.")
+            retention.append(f'<Picture {len(references)}> ([Shot 1] tabletop): match {label}.')
+        elif palm_display and not decouple_shape and not source.get('scale_role'):
+            definitions[-1] = (f"<Picture {len(references)}> defines only product {source['product_id']} "
+                               f"({source['product_name']}), purpose surface colors and pattern. "
+                               "Use the palm photograph for size. The script defines the number of objects.")
+            retention.append(f'<Picture {len(references)}> ([Shot 1] appearance): use surface details only.')
+        elif source.get('scale_role'):
+            retention.append(f'<Picture {len(references)}> ([Shot 1] physical scale): use only the real-world size relationship. Follow the written shot for how many hands are visible.')
+        elif decouple_shape:
             retention.append(
                 f'<Picture {len(references)}> ([Shot 1] product material identity): preserve color palette, surface texture and material identity only; do not restore intact factory geometry while deforming.'
             )
@@ -369,6 +394,26 @@ def generation_inputs(session, shot, settings, *, allow_no_visual_references=Fal
         visual_text = sanitize_qihao_transition_spoilers(visual_text)
         action_text = sanitize_qihao_transition_spoilers(action_text)
     visual_text = refilter_embedded_global_context(visual_text, shot_order=int(shot.order or 1))
+    mapping = production.get('feishu_image_map')
+    if table_display:
+        shot_description = "A product-only still life directly on a tabletop. All units rest on the surface with contact shadows. The camera alone moves."
+        visual_text = "仅拍摄桌面陈列的商品，每件直接接触台面，接触处有自然投影，周围留出可见台面。\n" + tabletop_text(visual_text)
+        action_text = tabletop_text(action_text)
+    elif palm_display:
+        slot = next(r['picture_index'] for r in references if r.get('scale_role') == 'palm')
+        guide = (f"Use <Picture {slot}> as the primary product-to-hand scale reference. "
+                 "The palm and its contents are in the same focal plane. Scale stays constant through the shot. ")
+        if not decouple_shape and not has_any_video_ref:
+            guide += ("Frame the full open palm from wrist to fingertips with clear space around each edge. "
+                      "Keep the object centered on the palm below the base of the fingers. ")
+        shot_description = guide + shot_description
+        visual_text = guide + '\n' + visual_text
+    visual_text = remap_source_numbers(visual_text, mapping, references)
+    action_text = remap_source_numbers(action_text, mapping, references)
+    if product_references and len({ref['product_id'] for ref in product_references}) == 1:
+        scale = scale_line(visual_text, handling=hand_shot(visual_text))
+        if scale:
+            visual_text = scale + '\n' + visual_text
     prompt='\n'.join(['subject_definitions:',*definitions,'summary:',
         '[reference generation] '+shot_description,
         'retention_analysis:',*retention,'detailed_description:',

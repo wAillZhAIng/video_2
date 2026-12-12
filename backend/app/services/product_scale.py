@@ -1,0 +1,140 @@
+"""Scale evidence is separate from geometry, layout and action evidence."""
+import re
+
+DIMENSIONS = re.compile(
+    r"(?<![\d.])(\d+(?:\.\d+)?)\s*[×xX*]\s*(\d+(?:\.\d+)?)"
+    r"(?:\s*[×xX*]\s*(\d+(?:\.\d+)?))?\s*(厘米|毫米|cm|mm)", re.I
+)
+HAND = re.compile(r"掌心|手掌|指尖|手指|拇指|手持|托举|拿起|手中|捏压|指腹|手握|握持|手部|\b(?:hands?|palm|fingers?|holding|grip)\b", re.I)
+SOURCE_INDEX = re.compile(r"参考图\s*#?\s*(\d+)")
+
+
+def role(image):
+    if image.get("scale_role") in {"palm", "dimensions", "sheet"}:
+        return image["scale_role"]
+    purpose = image.get("purpose")
+    notes = str(image.get("notes") or image.get("image_notes") or "")
+    if purpose == "packaging":
+        return "packaging"
+    if purpose in {"dimensions", "size"} or re.search("掌心比例|尺寸参考|尺寸标注|尺寸拼图", notes):
+        if "掌心比例" in notes:
+            return "palm"
+        return "sheet" if "尺寸拼图" in notes else "dimensions"
+    if "开裂效果" in notes or "已形变" in notes:
+        return "result"
+    if "裂纹初期" in notes or "形变中" in notes:
+        return "transition"
+    if "完好组合" in notes:
+        return "group"
+    return "identity"
+
+
+def hand_shot(text):
+    local = re.split(r"全局一致设定\s*[:：]", text)[0]
+    return bool(HAND.search(re.sub(r"无手部|无人手|没有手部|no hands?", "", local, flags=re.I)))
+
+
+def tabletop(text):
+    local = re.split(r"全局一致设定\s*[:：]", text)[0]
+    return (not hand_shot(local) and not re.search(r"人物|演员|出镜|人像|双手|手臂|拿|捏住|按压|抓|推开|打开|递给|穿戴|模特", local)
+            and bool(re.search(r"并排|稳立|平躺|陈列|静置|平放|横放|摆放|直立", local))
+            and bool(re.search(r"桌|台面|岛台|茶几|柜面|tabletop|countertop", local, re.I)))
+
+
+def tabletop_text(text):
+    local, sep, tail = text.partition("全局一致设定：")
+    if not sep:
+        return local
+    keep = [clause for clause in tail.split("；")
+            if not re.search(r"手部|手掌|手臂|指尖|人物[：:]|衣袖|前臂|掌心", clause)]
+    return local + sep + "；".join(keep)
+
+
+def attachment_role(filename):
+    """Read only explicit role hints. A generic detail photo is not a ruler."""
+    for pattern, purpose, label in (
+        (r"掌心比例|手掌对比|掌心尺寸|palm[_ -]?scale", "dimensions", "掌心比例"),
+        (r"尺寸|大小对比|比例图|dimension|size[_ -]?chart", "dimensions", "尺寸标注"),
+        (r"开裂效果|已形变", "detail", "开裂效果"),
+        (r"裂纹初期|形变中", "detail", "裂纹初期"),
+        (r"完好组合|全家福|组合图", "detail", "完好组合"),
+    ):
+        if re.search(pattern, filename, re.I):
+            return purpose, label
+    return None
+
+
+def scale_line(text, *, handling):
+    matches = {m.groups() for m in DIMENSIONS.finditer(text)}
+    if len(matches) != 1:
+        return ""
+    *sides, unit = matches.pop()
+    lengths = sorted((float(x) / (10 if unit.lower() in ("mm", "毫米") else 1)
+                      for x in sides if x), reverse=True)
+    if min(lengths) <= 0:
+        return ""
+    line = "单件实物尺寸约 " + " × ".join(f"{x:g}" for x in lengths) + " 厘米。全程保持相同实物尺度。"
+    if handling and lengths[0] <= 18 and lengths[1] <= 8:
+        # Approximate visual guide for an adult hand, never a calibrated measurement.
+        line += (f"以同一景深的成人手为参照，完好时长边约为腕横纹到中指尖全长的{lengths[0]/18:.0%}，"
+                 f"短边约为不含拇指掌宽的{lengths[1]/8:.0%}。手和产品同步靠近镜头，保留可见的掌缘。")
+    return line
+
+
+def select_with_scale(images, state, text, cap):
+    """Reserve scale slots before the generic photo filters and gallery sort."""
+    groups = {}
+    for im in images:
+        if im.get("id"):
+            groups.setdefault(role(im), []).append(im)
+    if not any(k in groups for k in ("palm", "sheet", "dimensions")):
+        return None
+    if state.get("packaging_stage") in {"sealed", "unboxing"}:
+        return None
+    handling = hand_shot(text)
+    changing = state.get("state_after") in {"deforming", "deformed", "consumed"}
+    prior = state.get("state_before") in {"deforming", "deformed", "consumed"}
+    mixed = bool(re.search(r"完好|完整产品|完好的|完整的|仍完整", text)) and prior
+    order = []
+    if handling:
+        order += ["palm", "dimensions", "sheet"]
+    else:
+        order += ["dimensions", "sheet", "palm"]
+    scale = next(k for k in order if k in groups)
+    appearance = ["group", "identity"] if not handling else ["identity", "group"]
+    if prior and not mixed:
+        priority = ["result", "transition", scale]
+        if not any(groups.get(k) for k in priority[:2]):
+            priority = ["identity", scale, "group"]
+    elif changing or prior:
+        priority = [appearance[0], scale, "result", "transition", appearance[1]]
+    elif handling and scale == "palm" and "identity" in groups:
+        # A lineup photo can duplicate the unit lifted out of the group.
+        priority = [scale, "identity"]
+    else:
+        priority = [appearance[0], scale, appearance[1]]
+    result = []
+    for key in priority:
+        if groups.get(key):
+            result.append(groups[key][0]["id"])
+    if "palm" in groups and handling and cap > 1 and groups["palm"][0]["id"] in result:
+        # Give the clean, real hand precedence over close-up catalog photographs.
+        result.remove(groups["palm"][0]["id"])
+        result.insert(0, groups["palm"][0]["id"])
+    if not result:
+        return None
+    return result[:max(1, cap)]
+
+
+def remap_source_numbers(text, mapping, references):
+    if not mapping:
+        return text
+    slots = {r["asset_id"]: r["picture_index"] for r in references if r.get("role") == "product"}
+    def replace(match):
+        source_id = mapping.get(match.group(1))
+        if not source_id:
+            return match.group(0)
+        if source_id in slots:
+            return f"<Picture {slots[source_id]}>"
+        return "脚本指定"
+    return SOURCE_INDEX.sub(replace, text)

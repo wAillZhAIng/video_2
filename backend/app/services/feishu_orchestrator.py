@@ -526,7 +526,13 @@ def ingest_record_media(
                 image_ids.append(by_sha[sha])
             else:
                 purpose = "front" if idx == 0 else "detail"
-                created = pl_service.add_image(session, settings, product_id, fname, data, purpose=purpose, notes=f"飞书参考图 #{idx+1}")
+                from app.services.product_scale import attachment_role
+                hint = attachment_role(fname)
+                notes = f"飞书参考图 #{idx+1}"
+                if hint:
+                    purpose, label = hint
+                    notes += f" [用途={label}]"
+                created = pl_service.add_image(session, settings, product_id, fname, data, purpose=purpose, notes=notes)
                 created_obj = created[0] if isinstance(created, tuple) else created
                 img_id = created_obj["id"] if isinstance(created_obj, dict) else created_obj.id
                 by_sha[sha] = img_id
@@ -979,6 +985,11 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
         raise AppError(422, "feishu_script_no_shots", f"{item.script_column} 无法解析出分镜，请检查脚本格式")
 
     parsed, cleaning_audit = apply_effective_render_rules(normalized, audio_mode=audio_mode)
+    # An explicit per-shot action plan takes precedence over a stale batch default.
+    # Full replication without action tags still follows the reference timeline.
+    flags = parsed.get("shot_action_reference_flags") or []
+    if ref_video_mode == "combined" and any(v is not None for v in flags) and not scoped_qihao75:
+        ref_video_mode = "action_shot"
     if scoped_qihao75:
         parsed["qihao75_full_audio"] = {
             "enabled": True,
@@ -1096,6 +1107,10 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
         session.flush()
         detail_src: dict[str, Any] = {"script_revision_id": script.id}
         prod_meta: dict[str, Any] = {}
+        if rec.product_image_ids_json:
+            prod_meta["feishu_image_map"] = {
+                str(n): iid for n, iid in enumerate(rec.product_image_ids_json, 1)
+            }
         explicit_src_tr = parsed_source_ranges[idx_s] if idx_s < len(parsed_source_ranges) else None
         out_tr = parsed_output_ranges[idx_s] if idx_s < len(parsed_output_ranges) else None
         tr = explicit_src_tr if (explicit_src_tr and len(explicit_src_tr) == 2 and explicit_src_tr[1] > explicit_src_tr[0]) else (
@@ -1253,6 +1268,11 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
     if rec.product_id and img_ids and session.get(m.Product, rec.product_id):
         from app.core.paths import safe_media_path as _safe_media_path
         img_meta_pool = []
+        from app.services.product_scale import role
+        # Reserve a place for scale evidence even when the library exceeds the H3 input budget.
+        img_rows.sort(key=lambda img: {"palm": 0, "dimensions": 1, "sheet": 2}.get(
+            role({"purpose": img.purpose, "notes": img.notes}), 3))
+        img_ids = [img.id for img in img_rows]
         for idx_i, img in enumerate(img_rows[:9]):
             thumb_abs = None
             if img.thumbnail_relative_path:
@@ -1266,7 +1286,7 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
                 "id": img.id,
                 "purpose": img.purpose or "other",
                 "notes": img.notes or "",
-                "order": img.order if img.order is not None else idx_i,
+                "order": idx_i,
                 **({"thumbnail_path": thumb_abs} if thumb_abs else {}),
             })
         shot_product_bindings = []
