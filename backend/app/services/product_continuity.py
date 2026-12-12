@@ -184,7 +184,8 @@ def inspect_product_image_visual_traits(image_path: str | Path | None) -> dict[s
         skin_mask = (hue >= 4.0) & (hue <= 22.0) & (sat >= 35.0) & (sat <= 190.0) & (val >= 70.0)
         skin_ratio = float(np.mean(skin_mask))
 
-        # 3. Dark thin dimension lines / text annotations in outer 22% ring on white studio photos
+        # 3. Dark thin dimension lines / text annotations on white studio photos
+        #    a) outer 22% ring (catches wide box dimension frames like 10cm x 7cm)
         m_px = 52
         outer_mask = np.zeros((240, 240), dtype=bool)
         outer_mask[:m_px, :] = True
@@ -193,11 +194,33 @@ def inspect_product_image_visual_traits(image_path: str | Path | None) -> dict[s
         outer_mask[:, -m_px:] = True
         dark_outer_ratio = float(np.mean((val[outer_mask] < 105.0) & (sat[outer_mask] < 60.0)))
 
+        #    b) dark text/arrows surrounded by pure-white studio background anywhere in frame
+        #       (catches centered single-item dimension infographics like "Height: 6.5 cm")
+        dark_mask = (val < 100.0) & (sat < 50.0)
+        white_mask = (val >= 235.0) & (sat <= 25.0)
+        pad_w = np.pad(white_mask, 3, mode="constant", constant_values=False)
+        near_white = np.zeros_like(white_mask)
+        for dy in (-3, 0, 3):
+            for dx in (-3, 0, 3):
+                near_white |= pad_w[3 + dy : 243 + dy, 3 + dx : 243 + dx]
+        dark_on_white_ratio = float(np.mean(dark_mask & near_white))
+
+        # 4. Foreground texture/edge complexity on clean studio photos (helps prefer cracked/detail shots on deformed cues)
+        fg_mask = ~white_mask
+        gx = np.abs(np.diff(val, axis=1))
+        gy = np.abs(np.diff(val, axis=0))
+        grad = np.zeros_like(val)
+        grad[:, :-1] += gx
+        grad[:-1, :] += gy
+        fg_edge_complexity = float(np.mean(grad[fg_mask])) if np.any(fg_mask) else 0.0
+
         is_clean_studio = bool(white_border_ratio >= 0.60 and skin_ratio < 0.14)
         is_hand_or_video_screenshot = bool(
             white_border_ratio < 0.35 and (skin_ratio >= 0.16 or ar >= 1.45)
         )
-        has_outer_box_or_annotations = bool(is_clean_studio and dark_outer_ratio >= 0.0025)
+        has_outer_box_or_annotations = bool(
+            is_clean_studio and (dark_outer_ratio >= 0.0025 or dark_on_white_ratio >= 0.00045)
+        )
 
         traits = {
             "analyzed": True,
@@ -207,6 +230,8 @@ def inspect_product_image_visual_traits(image_path: str | Path | None) -> dict[s
             "white_border_ratio": round(white_border_ratio, 3),
             "skin_ratio": round(skin_ratio, 3),
             "dark_outer_ratio": round(dark_outer_ratio, 4),
+            "dark_on_white_ratio": round(dark_on_white_ratio, 5),
+            "fg_edge_complexity": round(fg_edge_complexity, 2),
             "aspect_ratio": round(ar, 3),
         }
         if len(_IMAGE_TRAITS_CACHE) > 512:
@@ -577,11 +602,32 @@ def select_product_images_for_shot(
     else:
         pool = base_pool
 
+    # On bare shots, drop dimension-annotated infographics when clean unannotated product photos exist
+    if packaging_stage == "bare":
+        clean_unannotated = [item for item in pool if not item[4].get("has_outer_box_or_annotations")]
+        if clean_unannotated:
+            pool = clean_unannotated
+
     cap = max(1, int(max_images))
     if decoupled:
         # Already-deformed continuation shots need only 1 material/color anchor;
-        # initial intact->deforming shots keep up to 2 anchors.
+        # initial intact->deforming shots keep up to 2 anchors (primary intact + highest-detail/cracked clean photo).
         cap = min(cap, 1 if already_deformed else 2)
+        if cap >= 2 and len(pool) >= 3:
+            primary = pool[0]
+            clean_rest = [
+                item for item in pool[1:]
+                if not item[4].get("has_outer_box_or_annotations") and item[4].get("analyzed")
+            ]
+            if clean_rest:
+                best_detail = max(
+                    clean_rest,
+                    key=lambda it: (float(it[4].get("fg_edge_complexity") or 0.0), -it[2]),
+                )
+                if float(best_detail[4].get("fg_edge_complexity") or 0.0) > float(
+                    primary[4].get("fg_edge_complexity") or 0.0
+                ) * 1.15:
+                    return [primary[5], best_detail[5]]
 
     return [item[5] for item in pool[:cap]]
 
@@ -795,9 +841,10 @@ def build_product_definition_line(
         anchor_clause = " and the anchored frame-0 guide" if has_frame0_anchor else ""
         if action_only_video and has_video_reference:
             motion_guide = (
-                f"follow <Video 1>{anchor_clause} ONLY for hand-compression mechanics and physical deformation timing, "
-                f"while strictly preserving this product's true color stripes/palette and material finish from <Picture {picture_index}> "
-                f"(never copy <Video 1>'s background, plastic sheet, or reference object colors)"
+                f"follow <Video 1>{anchor_clause} for the exact hand-compression mechanics, physical deformation, "
+                f"shell-cracking/peeling behavior, and timing, while preserving this product's true color palette "
+                f"and proportions from <Picture {picture_index}> "
+                f"(do not copy <Video 1>'s background or plastic table sheet)"
             )
         elif has_video_reference:
             motion_guide = (
@@ -844,7 +891,10 @@ def build_product_definition_line(
 
     restoring_note = ""
     if isinstance(shot_state, Mapping) and shot_state.get("state_after") == "restoring":
-        restoring_note = " Allow natural elastic rebound toward the evidenced shape following <Video 1>."
+        if has_video_reference:
+            restoring_note = " Allow natural elastic rebound toward the evidenced shape following <Video 1>."
+        else:
+            restoring_note = " Allow natural elastic rebound toward the evidenced shape following the written shot action."
 
     return (
         f"<Picture {picture_index}> defines only product {product_id} ({product_name}), "

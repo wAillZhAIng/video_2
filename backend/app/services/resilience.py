@@ -415,8 +415,11 @@ _INLINE_SHOT_REF_RE = re.compile(
     r"(?:镜头|镜|#)\s*(\d+)(?:\s*[-–—~～至到]\s*(\d+))?"
 )
 _OPENING_ONLY_SUBJECT_RE = re.compile(r"开场(?:发言者|男性|女性|男子|女子|人物|演说)")
-_PACKAGING_PROP_RE = re.compile(r"(?:包装|收纳盒|翻盖盒|礼盒|黑盒|纸盒|海绵槽|EVA海绵|开箱)", re.IGNORECASE)
-_SHOT_MENTIONS_BOX_RE = re.compile(r"(?:盒|箱|包装|海绵|开箱)", re.IGNORECASE)
+_PACKAGING_PROP_RE = re.compile(
+    r"(?:包装|收纳盒|翻盖盒|礼盒|黑盒|纸盒|方盒|卡扣盒|塑料盒|透明盒|盒盖|收纳于|海绵槽|EVA海绵|开箱)",
+    re.IGNORECASE,
+)
+_SHOT_MENTIONS_BOX_RE = re.compile(r"(?:盒|箱|包装|海绵槽|EVA海绵|开箱)", re.IGNORECASE)
 _REMOTE_CLAUSE_RE = re.compile(r"配套[^。；;\n]*?遥控器[^。；;\n]*")
 _REF_IMAGE_CALLOUT_RE = re.compile(r"严格(?:按照|遵循)参考图[\d、,，\s及原片]*[—\-–：:]*")
 
@@ -652,9 +655,9 @@ def filter_global_context_for_shot(global_context: str, *, shot_order: int, shot
         if prefix and not shot_has_box and _PACKAGING_PROP_RE.search(prefix):
             prefix = ""
 
-        # Split body by `;`/`；`, and also split comma-separated multi-shot clauses (e.g. `开场...，镜头9...` or `，机车...`)
+        # Split body by `;`/`；`/`。`, and also split comma-separated multi-shot clauses (e.g. `开场...，镜头9...` or `，机车...`)
         raw_clauses: list[str] = []
-        for semi in re.split(r"[；;]+", body):
+        for semi in re.split(r"[；;。]+", body):
             semi = semi.strip()
             if not semi:
                 continue
