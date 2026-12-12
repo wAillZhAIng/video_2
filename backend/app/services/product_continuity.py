@@ -602,13 +602,20 @@ def select_product_images_for_shot(
     else:
         pool = base_pool
 
-    # On bare shots, drop dimension-annotated infographics when clean unannotated product photos exist
-    if packaging_stage == "bare":
+    # On deformed bare shots, drop dimension-annotated infographics when clean unannotated photos exist
+    # (static/intact shots keep them as the only real-world size anchor)
+    if packaging_stage == "bare" and decoupled:
         clean_unannotated = [item for item in pool if not item[4].get("has_outer_box_or_annotations")]
         if clean_unannotated:
             pool = clean_unannotated
 
     cap = max(1, int(max_images))
+    if decoupled and already_deformed:
+        # Continuation of a crushed product: anchor on the most detailed (cracked) clean photo, not the intact one
+        analyzed = [it for it in pool if it[4].get("analyzed")]
+        if analyzed:
+            best = max(analyzed, key=lambda it: (float(it[4].get("fg_edge_complexity") or 0.0), -it[2]))
+            return [best[5]]
     if decoupled:
         # Already-deformed continuation shots need only 1 material/color anchor;
         # initial intact->deforming shots keep up to 2 anchors (primary intact + highest-detail/cracked clean photo).
@@ -861,6 +868,8 @@ def build_product_definition_line(
             f"(color palette, surface texture, finish, and material feel) of product {product_id} ({product_name}), "
             f"purpose {purpose}. The product is in an active or continuing deformed state ({before} -> {after}). "
             f"DO NOT restore its intact, upright, or factory-new shape; {motion_guide}. "
+            f"Keep the same hands visible throughout; never add a third hand or any extra arm entering the frame. "
+            f"Keep its real-world finger-sized scale relative to the hands. "
             f"Do not copy incidental background people or hands, add unsupported accessories, "
             f"or transfer its appearance to another product. Declared visibility: {visible_json}"
         )
