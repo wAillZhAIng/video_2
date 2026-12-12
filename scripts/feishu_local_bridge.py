@@ -467,7 +467,7 @@ def build_agent_prompt_replicate(
 ```
    - 务必确保 JSON 语法完全合法且 `scripts` 数组恰好包含 {script_count} 条脚本！"""
     else:
-        delivery_rule = f"""7. 最终请把严格合法的 UTF-8 JSON 写入文件：`{output_json_path}`，JSON 结构如下（不要包含注释或多余文字）：
+        delivery_rule = f"""7. 直接在最终回复中返回一个合法的 JSON 对象。不要写文件，不要加代码围栏或注释。脚本换行使用 JSON 转义，结构如下：
 {{
   "summary": "一句话总结产品卖点与分镜设计要点（镜头数、总时长、节奏风格）",
   "scripts": [
@@ -475,7 +475,7 @@ def build_agent_prompt_replicate(
     ...
   ]
 }}
-写完 `{output_json_path}` 后请校验该 JSON 可被 Python `json.loads` 正确解析且 `len(scripts) == {script_count}`。"""
+确保 scripts 按列顺序包含 {script_count} 份不同且非空的脚本。桥接程序会校验并保存结果。"""
 
     if has_video:
         lead = f"请查看参考视频（`rea-video` 预拆解资料）与产品参考图，并严格按用户要求生成 {script_count} 份彼此不同的成品视频分镜脚本。"
@@ -664,7 +664,7 @@ def build_agent_prompt(
 ```
    - 务必确保 JSON 语法完全合法且 `scripts` 数组恰好包含 {script_count} 条脚本！"""
     else:
-        delivery_rule = f"""7. 最终请把严格合法的 UTF-8 JSON 写入文件：`{output_json_path}`，JSON 结构如下（不要包含注释或多余文字）：
+        delivery_rule = f"""7. 直接在最终回复中返回一个合法的 JSON 对象。不要写文件，不要加代码围栏或注释。脚本换行使用 JSON 转义，结构如下：
 {{
   "summary": "一句话总结产品卖点与分镜设计要点（镜头数、总时长、节奏风格）",
   "scripts": [
@@ -672,7 +672,7 @@ def build_agent_prompt(
     ...
   ]
 }}
-写完 `{output_json_path}` 后请校验该 JSON 可被 Python `json.loads` 正确解析且 `len(scripts) == {script_count}`。"""
+确保 scripts 按列顺序包含 {script_count} 份不同且非空的脚本。桥接程序会校验并保存结果。"""
 
     action_note = (
         "\n- 备注：本行已上传单动作参考视频，仅用于你标记 `动作参考：启用` 的那 1 个核心动作镜头；脚本请完全按产品图自主设计。"
@@ -1060,41 +1060,29 @@ def run_codex_engine(
     *,
     session_root: Path | None = None,
     thread_id: str | None = None,
+    image_paths: list[Path] | None = None,
 ) -> tuple[str, list[dict[str, Any]], str | None]:
     codex_exe = find_codex_exe()
     if not codex_exe:
         raise RuntimeError("未在本机找到 codex.exe，请先安装 Codex 或切换为 Antigravity 引擎")
     last_msg = work_dir / "codex_last_message.txt"
-    if output_json_path.exists():
-        output_json_path.unlink()
     if last_msg.exists():
         last_msg.unlink()
     cwd_root = session_root or work_dir
+    # Desktop model IDs and reasoning settings may not be available to CLI logins.
+    # Keep the login and use the CLI's account default on both new and resumed turns.
+    cmd = [codex_exe, "exec", "--sandbox", "read-only", "-C", str(cwd_root)]
     if thread_id:
-        cmd = [
-            codex_exe,
-            "exec",
-            "resume",
-            "--dangerously-bypass-approvals-and-sandbox",
-            "--skip-git-repo-check",
-            "--json",
-            "-o", str(last_msg),
-            thread_id,
-            "-",
-        ]
+        cmd.append("resume")
         log(f"Resuming fixed batch Codex conversation {thread_id} for {work_dir.name}")
     else:
-        cmd = [
-            codex_exe,
-            "exec",
-            "--dangerously-bypass-approvals-and-sandbox",
-            "--skip-git-repo-check",
-            "--json",
-            "-C", str(cwd_root),
-            "-o", str(last_msg),
-            "-",
-        ]
         log(f"Starting fixed batch Codex conversation in {cwd_root} for {work_dir.name}")
+    cmd.extend(["--ignore-user-config", "--skip-git-repo-check", "--json", "-o", str(last_msg)])
+    for path in image_paths or []:
+        cmd.extend(["-i", str(path.resolve())])
+    if thread_id:
+        cmd.append(thread_id)
+    cmd.append("-")
     proc = subprocess.run(
         cmd,
         input=prompt,
@@ -1107,10 +1095,28 @@ def run_codex_engine(
     )
     parsed_tid, agent_msg = _parse_codex_jsonl_stdout(proc.stdout or "")
     effective_tid = parsed_tid or thread_id
-    fallback = last_msg.read_text(encoding="utf-8", errors="replace") if last_msg.is_file() else (agent_msg or proc.stdout or "")
-    if proc.returncode != 0 and not output_json_path.is_file():
-        raise RuntimeError(f"Codex 执行失败 (code={proc.returncode}): {(proc.stderr or proc.stdout)[-500:]}")
-    summary, scripts = parse_scripts_output(output_json_path, fallback, script_cols)
+    if proc.returncode != 0:
+        reason = (proc.stderr or proc.stdout or "")[-500:]
+        for line in reversed((proc.stdout or "").splitlines()):
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict) and event.get("type") == "turn.failed":
+                error = event.get("error")
+                if isinstance(error, dict) and error.get("message"):
+                    reason = str(error["message"])[:500]
+                    break
+        raise RuntimeError(f"Codex 执行失败 (code={proc.returncode}): {reason}")
+    reply = last_msg.read_text(encoding="utf-8-sig") if last_msg.is_file() else ""
+    raw = _extract_json_dict_from_text(reply.strip() or agent_msg or "")
+    entries = raw.get("scripts") if isinstance(raw, dict) else None
+    if not isinstance(entries, list) or len(entries) != len(script_cols):
+        raise RuntimeError(f"Codex 未返回完整的 {len(script_cols)} 份脚本，已保留原有结果")
+    texts = [e.get("text") if isinstance(e, dict) else e for e in entries]
+    if any(not isinstance(t, str) or not t.strip() for t in texts) or len({t.strip() for t in texts}) != len(texts):
+        raise RuntimeError("Codex 返回了空白或重复脚本，已保留原有结果")
+    summary, scripts = parse_scripts_output(output_json_path, "", script_cols, raw_obj=raw)
     return summary, scripts, effective_tid
 
 
@@ -1727,6 +1733,7 @@ def process_sync_job(claimed: dict[str, Any]) -> None:
                         script_cols,
                         session_root=sync_root,
                         thread_id=batch_codex_thread_id,
+                        image_paths=row["image_locals"],
                     )
                     if new_tid:
                         if not batch_codex_thread_id:
