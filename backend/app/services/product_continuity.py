@@ -870,6 +870,7 @@ def build_product_definition_line(
             f"DO NOT restore its intact, upright, or factory-new shape; {motion_guide}. "
             f"Keep the same hands visible throughout; never add a third hand or any extra arm entering the frame. "
             f"Keep its real-world finger-sized scale relative to the hands. "
+            f"Every visible hand must stay attached to its own same-side arm and wrist with anatomically correct palm, thumb and finger orientation; no floating, detached, mirrored or swapped hands. "
             f"Do not copy incidental background people or hands, add unsupported accessories, "
             f"or transfer its appearance to another product. Declared visibility: {visible_json}"
         )
@@ -882,6 +883,7 @@ def build_product_definition_line(
             f"These photos are the appearance authority over conflicting generic descriptions. "
             f"The product is a solid, rigid collectible display object resting completely motionless on the surface "
             f"with locked geometry and fixed crisp edges throughout the entire shot. "
+            f"Every visible hand must stay attached to its own same-side arm and wrist with anatomically correct palm, thumb and finger orientation; no floating, detached, mirrored or swapped hands. "
             f"Do not copy incidental background people or hands, add unsupported accessories, "
             f"or transfer its appearance to another product. Declared visibility: {visible_json}"
         )
@@ -894,6 +896,7 @@ def build_product_definition_line(
             f"These photos are the appearance authority over conflicting generic descriptions. "
             f"The product holds a firm, solid, rigid structure and constant silhouette throughout the shot "
             f"while following the written placement or gentle handling. "
+            f"Every visible hand must stay attached to its own same-side arm and wrist with anatomically correct palm, thumb and finger orientation; no floating, detached, mirrored or swapped hands. "
             f"Do not copy incidental background people or hands, add unsupported accessories, "
             f"or transfer its appearance to another product. Declared visibility: {visible_json}"
         )
@@ -916,6 +919,7 @@ def build_product_definition_line(
         f"purpose {purpose}. Preserve its evidenced shape, proportions, colors, packaging and structural details. "
         f"These photos are the appearance authority over conflicting generic descriptions. "
         f"Follow the shot for actions and open/closed state.{restoring_note} "
-        f"Do not copy incidental background people or hands, add unsupported accessories, "
+        f"Every visible hand must stay attached to its own same-side arm and wrist with anatomically correct palm, thumb and finger orientation; no floating, detached, mirrored or swapped hands. "
+            f"Do not copy incidental background people or hands, add unsupported accessories, "
         f"or transfer its appearance to another product. Declared visibility: {visible_json}"
     )

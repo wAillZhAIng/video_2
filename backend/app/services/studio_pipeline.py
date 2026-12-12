@@ -1125,6 +1125,11 @@ async def _video(app, session, settings, run, entry, dispatch):
             height = risk['recommended_height']
             quality_overrides['steps'] = risk['recommended_steps']
             quality_overrides['ref_image_size'] = risk['recommended_ref_image_size']
+    _hand_text = f"{shot.visual_prompt or ''} {shot.action or ''}"
+    if snapshot['provider'] == 'comfyui' and re.search(r'(?:手|指|掌|拇指|\bhands?\b|\bfingers?\b)', _hand_text, re.IGNORECASE):
+        if int(quality_overrides.get('steps') or 0) < 20:
+            quality_overrides['steps'] = 20
+            entry['hand_steps_floor'] = 20
     if entry.get('oom_override'):
         oom_ov = entry['oom_override']
         width = int(oom_ov.get('width') or width)
