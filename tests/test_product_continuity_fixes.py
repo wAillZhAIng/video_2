@@ -19,7 +19,7 @@ def test_restoring_shot_without_video_has_no_dangling_video1_ref():
         has_video_reference=False,
     )
     assert "<Video 1>" not in line_no_vid
-    assert "written shot action" in line_no_vid
+    assert "never spontaneously inflate" in line_no_vid
 
     line_with_vid = build_product_definition_line(
         1,
@@ -27,7 +27,8 @@ def test_restoring_shot_without_video_has_no_dangling_video1_ref():
         shot_state=state,
         has_video_reference=True,
     )
-    assert "following <Video 1>" in line_with_vid
+    assert "directly shown in <Video 1>" in line_with_vid
+    assert "never spontaneously inflate" in line_with_vid
 
 
 def test_action_only_video_allows_shell_cracking_mechanics():

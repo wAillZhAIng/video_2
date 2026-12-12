@@ -892,9 +892,15 @@ def build_product_definition_line(
     restoring_note = ""
     if isinstance(shot_state, Mapping) and shot_state.get("state_after") == "restoring":
         if has_video_reference:
-            restoring_note = " Allow natural elastic rebound toward the evidenced shape following <Video 1>."
+            restoring_note = (
+                " Only allow subtle rebound if directly shown in <Video 1>; "
+                "never spontaneously inflate, expand, or split open without external hand force."
+            )
         else:
-            restoring_note = " Allow natural elastic rebound toward the evidenced shape following the written shot action."
+            restoring_note = (
+                " Keep the product geometry completely still and physically grounded without external hand force; "
+                "never spontaneously inflate, swell, or expand on its own."
+            )
 
     return (
         f"<Picture {picture_index}> defines only product {product_id} ({product_name}), "
