@@ -219,7 +219,7 @@ def inspect_product_image_visual_traits(image_path: str | Path | None) -> dict[s
             white_border_ratio < 0.35 and (skin_ratio >= 0.16 or ar >= 1.45)
         )
         has_outer_box_or_annotations = bool(
-            is_clean_studio and (dark_outer_ratio >= 0.0025 or dark_on_white_ratio >= 0.00045)
+            is_clean_studio and (dark_outer_ratio >= 0.0025 or dark_on_white_ratio >= 0.00025)
         )
 
         traits = {
