@@ -442,8 +442,8 @@ _GENERIC_TRAFFIC_CLAUSE_RE = re.compile(
 
 _SHOT_HAS_HUMAN_RE = re.compile(
     r"(?:人物|男性|女性|男子|女子|男人|女人|发言|演说|访谈|骑手|车手|游客|情侣|行人|"
-    r"双手|单手|右手|左手|手指|指尖|手掌|手势|面部|脸部|头肩|眼神|双目|嘴唇|胡茬|"
-    r"身穿|身着|穿着|小丑|模特|男孩|女孩)",
+    r"双手|单手|右手|左手|手指|指尖|手掌|掌心|手势|面部|脸部|头肩|眼神|双目|嘴唇|胡茬|"
+    r"身穿|身着|穿着|小丑|模特|男孩|女孩|握持|托住|托起|拿起|捏压|按压)",
     re.IGNORECASE,
 )
 _HUMAN_LINE_PREFIX_RE = re.compile(
@@ -452,7 +452,17 @@ _HUMAN_LINE_PREFIX_RE = re.compile(
 _HUMAN_WARDROBE_CLAUSE_RE = re.compile(
     r"(?:发言者|演说手势|发言神态|非裔美国人|African-American|European-American|Caucasian|"
     r"\d+\s*岁(?:欧美|美国|非裔)?(?:男|女)|身高\s*\d+\s*cm|鱼尾纹|抬头纹|胡茬|"
-    r"V领针织|针织(?:长袖)?衫|纯棉内搭|打底衫|针织棉面料|成人美码|休闲西装|精纺西装|圆领棉质T恤|小丑油彩|哑光油彩)",
+    r"V领针织|针织(?:长袖)?衫|纯棉内搭|打底衫|针织棉面料|成人美码|休闲西装|精纺西装|圆领棉质T恤|小丑油彩|哑光油彩|"
+    r"手部镜|手部纹理|连接同侧前臂|自然连接手掌|前臂从同侧|家居卫衣|棉质长袖)",
+    re.IGNORECASE,
+)
+_SHOT_HAS_MULTI_UNIT_RE = re.compile(
+    r"(?:(?:[2-9]|[二两三四五六七八九十多])(?:枚|个|件|只|支|瓶)|其余|并排|排列|一排|组合|套装|全家福)",
+    re.IGNORECASE,
+)
+_MULTI_UNIT_LAYOUT_CLAUSE_RE = re.compile(
+    r"(?:(?:[2-9]|[二两三四五六七八九十])(?:枚|个|件|只)[^；;。\n]*?(?:排列|并排|从左至右|依次为|数量|顺序)[^；;。\n]*|"
+    r"从左至右依次为[^；;。\n]*|严格采用参考图\d+的数量[、，,]?排列[^；;。\n]*)",
     re.IGNORECASE,
 )
 
@@ -548,6 +558,7 @@ def _filter_subitems_in_clause(
     shot_has_fence_villa: bool,
     shot_has_dock_sign: bool,
     shot_has_warning_sign: bool,
+    shot_has_multi_unit: bool = True,
 ) -> str:
     c = clause.strip(" ；;，,")
     if not c:
@@ -558,6 +569,10 @@ def _filter_subitems_in_clause(
         return ""
     if not shot_has_remote and _REMOTE_CLAUSE_RE.search(c):
         c = _REMOTE_CLAUSE_RE.sub("", c).strip(" ；;，,")
+    if not shot_has_multi_unit and _MULTI_UNIT_LAYOUT_CLAUSE_RE.search(c):
+        c = _MULTI_UNIT_LAYOUT_CLAUSE_RE.sub("", c).strip(" ；;，,：:")
+        if not c:
+            return ""
     if not shot_has_box and _PACKAGING_PROP_RE.search(c):
         return ""
     if not shot_has_dock_sign and _DOCK_SIGN_CLAUSE_RE.search(c):
@@ -631,6 +646,7 @@ def filter_global_context_for_shot(global_context: str, *, shot_order: int, shot
     shot_has_fence_villa = bool(_SHOT_HAS_FENCE_VILLA_RE.search(st))
     shot_has_dock_sign = bool(_SHOT_HAS_DOCK_SIGN_RE.search(st))
     shot_has_warning_sign = bool(_SHOT_HAS_WARNING_SIGN_RE.search(st))
+    shot_has_multi_unit = bool(_SHOT_HAS_MULTI_UNIT_RE.search(st))
 
     kept: list[str] = []
     for line in raw.splitlines():
@@ -682,6 +698,7 @@ def filter_global_context_for_shot(global_context: str, *, shot_order: int, shot
                 shot_has_fence_villa=shot_has_fence_villa,
                 shot_has_dock_sign=shot_has_dock_sign,
                 shot_has_warning_sign=shot_has_warning_sign,
+                shot_has_multi_unit=shot_has_multi_unit,
             )
             if fc:
                 kept_clauses.append(fc)

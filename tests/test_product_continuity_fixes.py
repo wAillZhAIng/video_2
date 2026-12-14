@@ -125,3 +125,23 @@ def test_deformed_static_showcase_forbids_spontaneous_cracking_and_drops_transit
     )
     assert "ALREADY in its final cracked/deformed state from frame 0" in line_palm
 
+
+def test_global_context_isolates_multi_unit_layout_and_hand_camera_clauses():
+    gc = (
+        "产品外观锚点：四枚圆角长条产品严格采用参考图5的数量、排列和配色，画面从左至右依次为蓝粉黄、粉黄蓝粉；"
+        "约6.5×2.5×2.5厘米；手部镜均为第一人称俯拍，前臂从同侧画面边缘自然连接手掌；场景为美式客厅实木茶几"
+    )
+    single_hand_shot = "第四枚完整产品横放于从画面下方伸入的掌心，拇指缓慢推进捏压"
+    out_hand = filter_global_context_for_shot(gc, shot_order=3, shot_text=single_hand_shot)
+    assert "从左至右依次为" not in out_hand
+    assert "6.5×2.5×2.5厘米" in out_hand
+    assert "手部镜均为第一人称俯拍" in out_hand
+
+    tabletop_shot = "第四枚动作后产品横卧桌面，木纹与自然侧影衬出壳片边缘厚度"
+    out_table = filter_global_context_for_shot(gc, shot_order=4, shot_text=tabletop_shot)
+    assert "手部镜" not in out_table
+    assert "前臂" not in out_table
+    assert "从左至右依次为" not in out_table
+    assert "美式客厅实木茶几" in out_table
+
+
