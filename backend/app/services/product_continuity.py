@@ -866,7 +866,12 @@ def build_product_definition_line(
                 f"purpose physical scale. {evidence}{already_def_note} Use the script for pose, count, setting and deformation. "
                 f"Keep the same scale during camera movement. Declared visibility: {visible_json}")
 
-    if should_decouple_product_shape(shot_state):
+    active_video_deform = bool(
+        isinstance(shot_state, Mapping)
+        and (has_video_reference or action_only_video)
+        and shot_state.get("state_after") in DEFORMED_STATES
+    )
+    if should_decouple_product_shape(shot_state) or active_video_deform:
         before = str((shot_state or {}).get("state_before") or "deforming")
         after = str((shot_state or {}).get("state_after") or "deformed")
         anchor_clause = " and the anchored frame-0 guide" if has_frame0_anchor else ""

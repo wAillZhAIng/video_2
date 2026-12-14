@@ -125,6 +125,32 @@ def select_with_scale(images, state, text, cap):
     for key in priority:
         if groups.get(key):
             result.append(groups[key][0]["id"])
+    # Fallback for untagged product galleries: when no image carries an explicit "开裂效果/裂纹初期" filename tag
+    # on a deforming/deformed shot, rank remaining clean identity images by foreground edge complexity so cracked/detail
+    # photos (e.g. ref_img_05 / ref_img_06) are still included instead of truncating to only intact [ord1, ord2].
+    if (changing or prior) and not groups.get("result") and len(groups.get("identity") or []) >= 2:
+        from app.services.product_continuity import inspect_product_image_visual_traits
+
+        scored_extra = []
+        for idx_im, im in enumerate(groups["identity"]):
+            if im["id"] in result:
+                continue
+            tr = inspect_product_image_visual_traits(im.get("absolute_path") or im.get("thumbnail_path"))
+            if tr.get("is_hand_or_video_screenshot") or tr.get("has_outer_box_or_annotations"):
+                continue
+            edge = float(tr.get("fg_edge_complexity") or 0.0)
+            scored_extra.append((edge, idx_im, im["id"]))
+        scored_extra.sort(key=lambda t: (-t[0], -t[1]))
+        if scored_extra:
+            if already_deformed_static and not mixed:
+                # Replace intact identity[0] with the highest-detail (cracked) photo on deformed->deformed showcase shots
+                first_id = groups["identity"][0]["id"]
+                if first_id in result and scored_extra[0][2] != first_id:
+                    result = [scored_extra[0][2] if x == first_id else x for x in result]
+            else:
+                for _, _, extra_id in scored_extra[:2]:
+                    if len(result) < max(1, cap) and extra_id not in result:
+                        result.append(extra_id)
     if "palm" in groups and handling and cap > 1 and groups["palm"][0]["id"] in result:
         # Give the clean, real hand precedence over close-up catalog photographs.
         result.remove(groups["palm"][0]["id"])

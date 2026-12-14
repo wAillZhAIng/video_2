@@ -145,3 +145,22 @@ def test_global_context_isolates_multi_unit_layout_and_hand_camera_clauses():
     assert "美式客厅实木茶几" in out_table
 
 
+def test_action_video_deform_decouples_even_if_script_mentions_rebound():
+    state = {
+        "state_before": "intact",
+        "state_after": "deformed",
+        "shape_restoration_allowed": True,  # e.g. stray "轻微回弹" in script
+        "packaging_stage": "bare",
+    }
+    line = build_product_definition_line(
+        1,
+        {"product_id": "p1", "product_name": "marsh666", "purpose": "front"},
+        shot_state=state,
+        has_video_reference=True,
+        action_only_video=True,
+    )
+    assert "shell-cracking/peeling behavior" in line
+    assert "DO NOT restore its intact" in line
+
+
+
