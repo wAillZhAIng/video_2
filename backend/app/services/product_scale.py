@@ -94,6 +94,10 @@ def select_with_scale(images, state, text, cap):
     handling = hand_shot(text)
     changing = state.get("state_after") in {"deforming", "deformed", "consumed"}
     prior = state.get("state_before") in {"deforming", "deformed", "consumed"}
+    already_deformed_static = (
+        state.get("state_before") in {"deformed", "consumed"}
+        and state.get("state_after") in {"deformed", "consumed"}
+    )
     mixed = bool(re.search(r"完好|完整产品|完好的|完整的|仍完整", text)) and prior
     order = []
     if handling:
@@ -102,7 +106,11 @@ def select_with_scale(images, state, text, cap):
         order += ["dimensions", "sheet", "palm"]
     scale = next(k for k in order if k in groups)
     appearance = ["group", "identity"] if not handling else ["identity", "group"]
-    if prior and not mixed:
+    if already_deformed_static and groups.get("result"):
+        # Already cracked/deformed static showcase: NEVER pass intact single-item or intermediate crack-stage photos,
+        # which cause the video model to spontaneously animate cracking from intact -> cracked without hand force.
+        priority = ["result", scale, "group"] if mixed else ["result", scale]
+    elif prior and not mixed:
         priority = ["result", "transition", scale]
         if not any(groups.get(k) for k in priority[:2]):
             priority = ["identity", scale, "group"]

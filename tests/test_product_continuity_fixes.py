@@ -78,3 +78,50 @@ def test_global_context_strips_box_sentence_on_bare_and_sponge_core_shots():
     )
     assert "方盒" in box_out
     assert "CRACKLE FLUFF" in box_out
+
+
+def test_deformed_static_showcase_forbids_spontaneous_cracking_and_drops_transition_images():
+    from app.services.product_scale import select_with_scale
+
+    state = {
+        "state_before": "deformed",
+        "state_after": "deformed",
+        "shape_restoration_allowed": False,
+        "packaging_stage": "bare",
+    }
+    images = [
+        {"id": "img_intact", "purpose": "front", "notes": "飞书参考图 #1 [用途=完好单品]"},
+        {"id": "img_group", "purpose": "detail", "notes": "飞书参考图 #4 [用途=完好组合]"},
+        {"id": "img_trans", "purpose": "detail", "notes": "飞书参考图 #5 [用途=裂纹初期]"},
+        {"id": "img_result", "purpose": "detail", "notes": "飞书参考图 #6 [用途=开裂效果]"},
+        {"id": "img_palm", "purpose": "dimensions", "notes": "飞书参考图 #1 [用途=掌心比例]"},
+    ]
+    selected = select_with_scale(
+        images,
+        state,
+        "硬切至摊开的掌心，动作后的第二枚产品安放其中，其余三枚完整产品在背景柔焦中",
+        4,
+    )
+    assert "img_result" in selected
+    assert "img_palm" in selected
+    assert "img_intact" not in selected
+    assert "img_trans" not in selected
+
+    line_detail = build_product_definition_line(
+        2,
+        {"product_id": "p1", "product_name": "marsh555", "purpose": "detail"},
+        shot_state=state,
+        has_video_reference=False,
+    )
+    assert "active or continuing" not in line_detail
+    assert "zero new cracking" in line_detail
+    assert "completely motionless" in line_detail
+
+    line_palm = build_product_definition_line(
+        1,
+        {"product_id": "p1", "product_name": "marsh555", "purpose": "dimensions", "notes": "[用途=掌心比例]"},
+        shot_state=state,
+        has_video_reference=False,
+    )
+    assert "ALREADY in its final cracked/deformed state from frame 0" in line_palm
+

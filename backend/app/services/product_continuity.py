@@ -854,20 +854,46 @@ def build_product_definition_line(
                     "Keep it within the palm with visible margins, as photographed."
                     if scale_role == "palm" else
                     "Use the indicated dimensions for one unit, ignoring diagram layout, labels and arrows.")
+        st_b = str((shot_state or {}).get("state_before") or "")
+        st_a = str((shot_state or {}).get("state_after") or "")
+        already_def_note = (
+            " The product is ALREADY in its final cracked/deformed state from frame 0 and stays completely motionless; "
+            "use this photo ONLY for hand-to-product size ratio, NEVER start intact or spontaneously crack."
+            if (st_b in {"deformed", "consumed"} and st_a in {"deformed", "consumed"} and not has_video_reference)
+            else ""
+        )
         return (f"<Picture {picture_index}> defines only product {product_id} ({product_name}), "
-                f"purpose physical scale. {evidence} Use the script for pose, count, setting and deformation. "
+                f"purpose physical scale. {evidence}{already_def_note} Use the script for pose, count, setting and deformation. "
                 f"Keep the same scale during camera movement. Declared visibility: {visible_json}")
 
     if should_decouple_product_shape(shot_state):
         before = str((shot_state or {}).get("state_before") or "deforming")
         after = str((shot_state or {}).get("state_after") or "deformed")
         anchor_clause = " and the anchored frame-0 guide" if has_frame0_anchor else ""
+        already_deformed_static = (
+            before in {"deformed", "consumed"}
+            and after in {"deformed", "consumed"}
+            and not has_video_reference
+        )
+        if already_deformed_static:
+            return (
+                f"<Picture {picture_index}> defines the final cracked/deformed appearance and material identity "
+                f"of product {product_id} ({product_name}), purpose {purpose}. "
+                f"The product is ALREADY in its final cracked/deformed state from frame 0 and rests completely motionless "
+                f"throughout the entire shot with locked geometry — zero new cracking, zero spontaneous splitting, "
+                f"zero self-deformation, and zero expansion without external hand force. "
+                f"Keep the same hands visible throughout; never add a third hand or any extra arm entering the frame. "
+                f"Keep its real-world finger-sized scale relative to the hands. "
+                f"Every visible hand must stay attached to its own same-side arm and wrist with anatomically correct palm, thumb and finger orientation; no floating, detached, mirrored or swapped hands. "
+                f"Do not copy incidental background people or hands, add unsupported accessories, "
+                f"or transfer its appearance to another product. Declared visibility: {visible_json}"
+            )
         if action_only_video and has_video_reference:
             motion_guide = (
                 f"follow <Video 1>{anchor_clause} for the exact hand-compression mechanics, physical deformation, "
                 f"shell-cracking/peeling behavior, and timing, while preserving this product's true color palette "
                 f"and proportions from <Picture {picture_index}> "
-                f"(never copy <Video 1>'s background or plastic table sheet)"
+                f"(do not copy <Video 1>'s background or plastic table sheet)"
             )
         elif has_video_reference:
             motion_guide = (
