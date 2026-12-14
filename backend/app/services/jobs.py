@@ -201,21 +201,35 @@ async def poll_job(settings, session_factory, job_id):
                 if raw_dest.exists() and hashlib.sha256(raw_dest.read_bytes()).digest() != raw_digest:
                     raise AppError(409, 'output_already_exists', '已有云端原始文件不同，拒绝覆盖')
             if dest.exists() and hashlib.sha256(dest.read_bytes()).digest() != raw_digest:
-                # A previous mixing step may have finished before its DB commit.
-                # Only recover if the separately saved original matches the
-                # provider download; never treat the existing file as trusted or
-                # overwrite it. Rebuild into a fresh, exclusively-created path.
-                if raw_dest == dest or not raw_dest.exists():
-                    raise AppError(409, 'output_already_exists', '已有文件不同；拒绝覆盖历史视频')
-                while True:
-                    candidate = output_dir / f'{job.id}-recovered-{uuid.uuid4().hex}.mp4'
-                    try:
-                        with candidate.open('xb') as output:
-                            output.write(raw_data)
-                        dest = candidate
-                        break
-                    except FileExistsError:
-                        continue
+                # For local comfyui_h3 jobs, an earlier poll attempt may have modified `dest` in-place
+                # (e.g. static_shot_lock / audio_bgm_guard) before failing prior to DB commit.
+                # If no VideoRevision owns `dest` yet, safely restore raw_data instead of trapping in 409.
+                dest_rel = media_relative(settings.media_root, dest)
+                existing_rev = (
+                    None
+                    if is_cloud_video
+                    else session.scalar(select(VideoRevision.id).where(VideoRevision.relative_path == dest_rel))
+                )
+                if not is_cloud_video and existing_rev is None:
+                    tmp_restore = dest.with_suffix(f".restore-{uuid.uuid4().hex[:8]}.mp4")
+                    tmp_restore.write_bytes(raw_data)
+                    tmp_restore.replace(dest)
+                else:
+                    # A previous mixing step may have finished before its DB commit.
+                    # Only recover if the separately saved original matches the
+                    # provider download; never treat the existing file as trusted or
+                    # overwrite it. Rebuild into a fresh, exclusively-created path.
+                    if raw_dest == dest or not raw_dest.exists():
+                        raise AppError(409, 'output_already_exists', '已有文件不同；拒绝覆盖历史视频')
+                    while True:
+                        candidate = output_dir / f'{job.id}-recovered-{uuid.uuid4().hex}.mp4'
+                        try:
+                            with candidate.open('xb') as output:
+                                output.write(raw_data)
+                            dest = candidate
+                            break
+                        except FileExistsError:
+                            continue
             elif not dest.exists():
                 with dest.open('xb') as output:
                     output.write(raw_data)

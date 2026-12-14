@@ -68,11 +68,17 @@ def _probe_video_meta(video_path: Path, ffprobe_path: str = "ffprobe") -> dict[s
                 fps = round(fnum / fden, 3)
         except ValueError:
             pass
+    nb_frames = 0
+    try:
+        nb_frames = int(v_stream.get("nb_frames") or 0)
+    except (ValueError, TypeError):
+        nb_frames = 0
     return {
         "width": width,
         "height": height,
         "duration": max(1.0, duration),
         "fps": fps,
+        "nb_frames": nb_frames,
         "has_audio": a_stream is not None,
     }
 
@@ -141,7 +147,8 @@ def lock_static_shot_video(
         height = height - (height % 2)
         fps = int(round(meta["fps"])) or 24
         duration = float(meta["duration"])
-        total_frames = max(fps, int(round(duration * fps)))
+        total_frames = int(meta.get("nb_frames") or 0) or max(fps, int(round(duration * fps)))
+        exact_dur = total_frames / float(fps)
         motion = infer_static_camera_motion(prompt_text)
 
         frame_idx = _select_sharpest_early_frame(src, frame_png)
@@ -189,12 +196,12 @@ def lock_static_shot_video(
             cmd.extend(["-map", "0:v:0"])
         cmd.extend([
             "-vf", vf,
-            "-t", f"{duration:.3f}",
+            "-frames:v", str(total_frames),
             "-c:v", "libx264", "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p",
             "-movflags", "+faststart",
         ])
         if meta["has_audio"]:
-            cmd.extend(["-c:a", "aac", "-b:a", "192k", "-shortest"])
+            cmd.extend(["-af", f"apad,atrim=0:{exact_dur:.6f}", "-c:a", "aac", "-b:a", "192k"])
         cmd.append(str(locked_mp4))
 
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
