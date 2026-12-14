@@ -457,7 +457,7 @@ _HUMAN_WARDROBE_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 _SHOT_HAS_MULTI_UNIT_RE = re.compile(
-    r"(?:(?:[2-9]|[二两三四五六七八九十多])(?:枚|个|件|只|支|瓶)|其余|并排|排列|一排|组合|套装|全家福)",
+    r"(?:(?<!第)(?:[2-9]|[二两三四五六七八九十多])(?:枚|个|件|只|支|瓶)|其余|并排|排列|一排|组合|套装|全家福|盒|箱|包装)",
     re.IGNORECASE,
 )
 _MULTI_UNIT_LAYOUT_CLAUSE_RE = re.compile(
