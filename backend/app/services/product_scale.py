@@ -214,8 +214,13 @@ def select_with_scale(images, state, text, cap):
                         result = filtered_no_hand
             else:
                 for _, _, extra_id in scored_extra[:1]:
-                    if len(result) < max(1, cap) and extra_id not in result:
-                        result.append(extra_id)
+                    if extra_id not in result:
+                        if len(result) < max(1, cap):
+                            result.append(extra_id)
+                        elif cap >= 2 and len(result) >= 2:
+                            # Replace redundant secondary intact cutout with the highest-edge cracked/result photo
+                            # so action shots get [clean hand/intact scale anchor, cracked shell target].
+                            result[-1] = extra_id
     if "palm" in groups and handling and cap > 1 and groups["palm"][0]["id"] in result:
         # Give the clean, real hand precedence over close-up catalog photographs.
         result.remove(groups["palm"][0]["id"])
