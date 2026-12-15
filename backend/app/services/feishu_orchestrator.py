@@ -970,6 +970,13 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
         audio_mode = "ambient_only"
     _raw_mode = str(opts.get("reference_video_mode") or "")
     ref_video_mode = _raw_mode if _raw_mode in {"none", "combined"} else "action_shot"
+    try:
+        from app.services.ai_services import resolve_service as _resolve_vid_svc
+        _, _active_vid_snap = _resolve_vid_svc(session, "video_generation")
+        if _active_vid_snap.get("provider") == "video_api":
+            ref_video_mode = "none"
+    except AppError:
+        pass
 
     # Offline parse resolution: deterministic fast-path or persisted verified cache (never calls cloud API in GPU loop)
     try:
@@ -1376,7 +1383,11 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
         width=int(opts.get("width") or 576),
         height=int(opts.get("height") or 1024),
         max_retries=2,
-        shot_reference_video_overrides={s.id: [] for s in shots if _is_no_product_shot(s.visual_prompt)},
+        shot_reference_video_overrides=(
+            {s.id: [] for s in shots}
+            if _allow_cloud
+            else {s.id: [] for s in shots if _is_no_product_shot(s.visual_prompt)}
+        ),
         auto_tier_routing=bool(opts.get("auto_tier_routing", True)),
         auto_carryover_frame=bool(opts.get("auto_carryover_frame", True)),
     )
@@ -1803,7 +1814,11 @@ def _start_repair_item(session: Session, settings, rep: FeishuRepairItem) -> Non
         s_obj.action = act_clean
         s_obj.narration = nar_clean
     session.flush()
-    overrides = {s.id: [] for s in proj_shots if _is_no_product_shot(s.visual_prompt)}
+    overrides = (
+        {s.id: [] for s in proj_shots}
+        if _allow_cloud_rep
+        else {s.id: [] for s in proj_shots if _is_no_product_shot(s.visual_prompt)}
+    )
     from app.services.ai_services import resolve_service as _resolve_service
     from app.services.super_resolution import status as _sr_status
     from app.services.video_quality import plan as _quality_plan, seedvr_capabilities as _seedvr_caps
