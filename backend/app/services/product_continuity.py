@@ -637,9 +637,10 @@ def select_product_images_for_shot(
                     clean_rest,
                     key=lambda it: (float(it[4].get("fg_edge_complexity") or 0.0), -it[2]),
                 )
-                if float(best_detail[4].get("fg_edge_complexity") or 0.0) > float(
-                    primary[4].get("fg_edge_complexity") or 0.0
-                ) * 1.15:
+                baseline_edge = min(
+                    float(it[4].get("fg_edge_complexity") or 0.0) for it in clean_rest
+                )
+                if float(best_detail[4].get("fg_edge_complexity") or 0.0) > max(baseline_edge, 0.01) * 1.15:
                     return [primary[5], best_detail[5]]
 
     return [item[5] for item in pool[:cap]]
