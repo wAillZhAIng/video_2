@@ -90,7 +90,7 @@ export function FeishuWorkbenchPanel({
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [previewLoaded, setPreviewLoaded] = useState(false);
   const [aspectRatio, setAspectRatio] = useState<'9:16' | '16:9'>('9:16');
-  const [resolution, setResolution] = useState<'4k' | '1080p' | '720p'>('4k');
+  const [resolution, setResolution] = useState<'4k' | '1080p' | '720p'>('720p');
   const [audioMode, setAudioMode] = useState<'ambient_only' | 'mute' | 'auto'>('ambient_only');
   const [referenceVideoMode, setReferenceVideoMode] = useState<'action_shot' | 'none' | 'combined'>('action_shot');
 

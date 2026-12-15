@@ -811,10 +811,10 @@ def start_generation_batch(
         raise AppError(409, "feishu_nothing_to_generate", "没有可入队生成的飞书脚本，请先点击「一键同步飞书」或勾选需要重生成的脚本")
 
     q_opts = dict(quality) if quality else {
-        "resolution": "4k",
+        "resolution": "720p",
         "mode": "fast",
         "aspect_ratio": "9:16",
-        "processing": "ai_super_resolution",
+        "processing": "lanczos",
     }
     if q_opts.get("processing") == "native":
         q_opts["processing"] = "lanczos"
@@ -1329,6 +1329,33 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
     session.flush()
 
     from app.services.ai_services import resolve_service as _resolve_service
+    from app.services.super_resolution import status as _sr_status
+    from app.services.video_quality import plan as _quality_plan, seedvr_capabilities as _seedvr_caps
+    from app.schemas_quality import QualitySettings as _QualitySettings
+
+    def _safe_verified_quality(raw_q: dict[str, Any] | None, fallback_ratio: str) -> dict[str, Any]:
+        q = dict(raw_q) if isinstance(raw_q, dict) else {"resolution": "720p", "mode": "fast", "aspect_ratio": fallback_ratio, "processing": "lanczos"}
+        q.setdefault("aspect_ratio", fallback_ratio)
+        q.setdefault("mode", "fast")
+        if q.get("processing") == "native":
+            q["processing"] = "lanczos"
+        try:
+            cfg = _QualitySettings.model_validate(q).model_dump()
+            prop = _quality_plan(cfg, None, _seedvr_caps(session, settings)) if cfg["processing"] == "seedvr2" else _quality_plan(cfg, _sr_status(settings))
+            if prop.get("supported"):
+                return cfg
+        except Exception:
+            pass
+        # Fallback to verified lanczos at requested resolution (or 720p if 4k/lanczos is unsupported)
+        for res_try in (q.get("resolution") or "720p", "1080p", "720p"):
+            try:
+                cand = _QualitySettings.model_validate({**q, "resolution": res_try, "processing": "lanczos"}).model_dump()
+                if _quality_plan(cand, _sr_status(settings)).get("supported"):
+                    return cand
+            except Exception:
+                continue
+        return {"resolution": "720p", "mode": "fast", "aspect_ratio": fallback_ratio, "processing": "lanczos"}
+
     _allow_cloud = bool(opts.get("allow_cloud_costs", False))
     try:
         _, _vid_snap = _resolve_service(session, "video_generation", project_id=project.id)
@@ -1336,12 +1363,14 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
             _allow_cloud = True
     except AppError:
         pass
+    _fallback_ar = shots[0].aspect_ratio if shots else "9:16"
+    _verified_quality = _safe_verified_quality(opts.get("quality"), _fallback_ar)
     start_payload = PipelineStart(
         dialogue_audio_policy="skip" if audio_mode == "mute" else "auto",
         assembly_audio_policy="mute" if audio_mode == "mute" else "preserve",
         automatic_draft_assembly=False,
         automatic_final_assembly=True,
-        quality=opts.get("quality"),
+        quality=_verified_quality,
         allow_cloud_costs=_allow_cloud,
         allow_paid_fallback=False,
         width=int(opts.get("width") or 576),
@@ -1776,6 +1805,9 @@ def _start_repair_item(session: Session, settings, rep: FeishuRepairItem) -> Non
     session.flush()
     overrides = {s.id: [] for s in proj_shots if _is_no_product_shot(s.visual_prompt)}
     from app.services.ai_services import resolve_service as _resolve_service
+    from app.services.super_resolution import status as _sr_status
+    from app.services.video_quality import plan as _quality_plan, seedvr_capabilities as _seedvr_caps
+    from app.schemas_quality import QualitySettings as _QualitySettings
     _allow_cloud_rep = bool(opts.get("allow_cloud_costs", False))
     try:
         _, _vid_snap_rep = _resolve_service(session, "video_generation", project_id=rep.project_id)
@@ -1783,12 +1815,26 @@ def _start_repair_item(session: Session, settings, rep: FeishuRepairItem) -> Non
             _allow_cloud_rep = True
     except AppError:
         pass
+    _rep_ar = proj_shots[0].aspect_ratio if proj_shots else "9:16"
+    _rep_q = dict(opts.get("quality") or {"resolution": "720p", "mode": "fast", "aspect_ratio": _rep_ar, "processing": "lanczos"})
+    _rep_q.setdefault("aspect_ratio", _rep_ar)
+    if _rep_q.get("processing") == "native":
+        _rep_q["processing"] = "lanczos"
+    try:
+        _rep_cfg = _QualitySettings.model_validate(_rep_q).model_dump()
+        _rep_prop = _quality_plan(_rep_cfg, None, _seedvr_caps(session, settings)) if _rep_cfg["processing"] == "seedvr2" else _quality_plan(_rep_cfg, _sr_status(settings))
+        if not _rep_prop.get("supported"):
+            _rep_q = {"resolution": "720p", "mode": "fast", "aspect_ratio": _rep_ar, "processing": "lanczos"}
+        else:
+            _rep_q = _rep_cfg
+    except Exception:
+        _rep_q = {"resolution": "720p", "mode": "fast", "aspect_ratio": _rep_ar, "processing": "lanczos"}
     start_payload = PipelineStart(
         dialogue_audio_policy="skip" if audio_mode == "mute" else "auto",
         assembly_audio_policy="mute" if audio_mode == "mute" else "preserve",
         automatic_draft_assembly=False,
         automatic_final_assembly=True,
-        quality=opts.get("quality"),
+        quality=_rep_q,
         allow_cloud_costs=_allow_cloud_rep,
         allow_paid_fallback=False,
         width=int(opts.get("width") or 576),
