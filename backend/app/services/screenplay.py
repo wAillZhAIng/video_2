@@ -216,7 +216,7 @@ def generation_inputs(session, shot, settings, *, allow_no_visual_references=Fal
     decouple_shape = should_decouple_product_shape(shot_product_state)
     _shot_ref_overrides = production.get('reference_video_overrides')
     _shot_video_cleared = (
-        isinstance(_shot_ref_overrides, Mapping)
+        isinstance(_shot_ref_overrides, dict)
         and shot.id in _shot_ref_overrides
         and not _shot_ref_overrides.get(shot.id)
     )
@@ -226,7 +226,7 @@ def generation_inputs(session, shot, settings, *, allow_no_visual_references=Fal
     has_any_video_ref = False if _shot_video_cleared else bool(
         has_single_action_ref
         or production.get('motion_references')
-        or (isinstance(_shot_ref_overrides, Mapping) and bool(_shot_ref_overrides.get(shot.id)))
+        or (isinstance(_shot_ref_overrides, dict) and bool(_shot_ref_overrides.get(shot.id)))
     )
     if product_references and not production.get('feishu_image_map') and not all(
         bool((r.get('visible_state') or {}).get('reference_selection_confirmed'))
