@@ -196,7 +196,7 @@ export function FeishuWorkbenchPanel({
             resolution,
             mode: 'fast',
             aspect_ratio: aspectRatio,
-            processing: resolution === '4k' ? 'ai_super_resolution' : 'native',
+            processing: resolution === '4k' ? 'ai_super_resolution' : 'lanczos',
           },
           ...dims,
           audio_mode: audioMode,

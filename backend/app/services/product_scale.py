@@ -64,20 +64,46 @@ def attachment_role(filename):
     return None
 
 
+NAMED_DIM = re.compile(
+    r"(?:长|高|宽|直径|厚|边长)\s*(?:约|大约|约为|为)?\s*(\d+(?:\.\d+)?)\s*(厘米|毫米|cm|mm)", re.I
+)
+
+
 def scale_line(text, *, handling):
+    lengths = []
     matches = {m.groups() for m in DIMENSIONS.finditer(text)}
-    if len(matches) != 1:
-        return ""
-    *sides, unit = matches.pop()
-    lengths = sorted((float(x) / (10 if unit.lower() in ("mm", "毫米") else 1)
-                      for x in sides if x), reverse=True)
-    if min(lengths) <= 0:
+    if len(matches) == 1:
+        *sides, unit = matches.pop()
+        lengths = sorted((float(x) / (10 if unit.lower() in ("mm", "毫米") else 1)
+                          for x in sides if x), reverse=True)
+    else:
+        named = NAMED_DIM.findall(text)
+        if len(named) >= 2:
+            vals = []
+            for num, unit in named[:3]:
+                v = float(num) / (10 if unit.lower() in ("mm", "毫米") else 1)
+                if v > 0:
+                    vals.append(v)
+            if len(vals) >= 2:
+                lengths = sorted(vals, reverse=True)
+    if not lengths or min(lengths) <= 0:
         return ""
     line = "单件实物尺寸约 " + " × ".join(f"{x:g}" for x in lengths) + " 厘米。全程保持相同实物尺度。"
     if handling and lengths[0] <= 18 and lengths[1] <= 8:
         # Approximate visual guide for an adult hand, never a calibrated measurement.
         line += (f"以同一景深的成人手为参照，完好时长边约为腕横纹到中指尖全长的{lengths[0]/18:.0%}，"
                  f"短边约为不含拇指掌宽的{lengths[1]/8:.0%}。手和产品同步靠近镜头，保留可见的掌缘。")
+    if lengths[0] <= 8.5:
+        if handling:
+            line += (
+                f"【强制小尺寸物理锁】该产品是掌心小物件（总长仅约{lengths[0]:g}cm，短于成人中指长度，仅占单掌心约一半）。"
+                f"全程保持这个小巧实物比例（总长不超过{lengths[0]+1.5:g}cm），单手手指轻松持握。"
+            )
+        else:
+            line += (
+                f"【强制小尺寸物理锁】该产品是小巧精致的微型单件（总长仅约{lengths[0]:g}cm），"
+                "安静平放于宽阔干净的台面上，周围留出充足桌面空间，全程保持小巧真实实物比例。"
+            )
     return line
 
 
@@ -125,6 +151,25 @@ def select_with_scale(images, state, text, cap):
     for key in priority:
         if groups.get(key):
             result.append(groups[key][0]["id"])
+    # On intact no-hand tabletop shots, if identity[0] is a hand-in-palm photo, prefer a clean intact
+    # studio product cutout (lowest edge complexity, no hand, no annotations) so 3D silhouette is accurate.
+    if (not handling) and (not changing) and (not prior) and len(groups.get("identity") or []) >= 2:
+        from app.services.product_continuity import inspect_product_image_visual_traits
+        first_im = groups["identity"][0]
+        first_tr = inspect_product_image_visual_traits(first_im.get("absolute_path") or first_im.get("thumbnail_path"))
+        if float(first_tr.get("skin_ratio") or 0.0) >= 0.12:
+            clean_intact = []
+            for idx_im, im in enumerate(groups["identity"][1:], 1):
+                if im["id"] in result:
+                    continue
+                tr = inspect_product_image_visual_traits(im.get("absolute_path") or im.get("thumbnail_path"))
+                if (tr.get("is_clean_studio")
+                        and float(tr.get("skin_ratio") or 0.0) < 0.05
+                        and not tr.get("has_outer_box_or_annotations")):
+                    clean_intact.append((float(tr.get("fg_edge_complexity") or 999.0), idx_im, im["id"]))
+            clean_intact.sort(key=lambda t: (t[0], t[1]))
+            if clean_intact and len(result) < max(1, cap):
+                result.insert(0, clean_intact[0][2])
     # Fallback for untagged product galleries: when no image carries an explicit "开裂效果/裂纹初期" filename tag
     # on a deforming/deformed shot, rank remaining clean identity images by foreground edge complexity so cracked/detail
     # photos (e.g. ref_img_05 / ref_img_06) are still included instead of truncating to only intact [ord1, ord2].
@@ -143,18 +188,53 @@ def select_with_scale(images, state, text, cap):
         scored_extra.sort(key=lambda t: (-t[0], -t[1]))
         if scored_extra:
             if already_deformed_static and not mixed:
-                # Replace intact identity[0] with the highest-detail (cracked) photo on deformed->deformed showcase shots
-                first_id = groups["identity"][0]["id"]
-                if first_id in result and scored_extra[0][2] != first_id:
-                    result = [scored_extra[0][2] if x == first_id else x for x in result]
+                # Keep real hand-in-frame scale anchor if identity[0] has skin/hand, and append at most 1 cracked detail photo
+                # so the model preserves true palm-to-product scale while rendering the cracked shell texture.
+                first_im = groups["identity"][0]
+                first_tr = inspect_product_image_visual_traits(first_im.get("absolute_path") or first_im.get("thumbnail_path"))
+                first_has_hand = float(first_tr.get("skin_ratio") or 0.0) >= 0.12
+                if first_has_hand and handling:
+                    if scored_extra[0][2] not in result and len(result) < max(1, cap):
+                        result.append(scored_extra[0][2])
+                else:
+                    first_id = first_im["id"]
+                    if first_id in result and scored_extra[0][2] != first_id:
+                        result = [scored_extra[0][2] if x == first_id else x for x in result]
+                # On no-hand deformed static showcase shots, drop hand-containing dimension/palm charts
+                # so cloud H3 never hallucinates hands or inflates the object to fill a reference palm.
+                if not handling and len(result) > 1:
+                    by_id = {im["id"]: im for im in images if im.get("id")}
+                    filtered_no_hand = [
+                        rid for rid in result
+                        if float(inspect_product_image_visual_traits(
+                            by_id[rid].get("absolute_path") or by_id[rid].get("thumbnail_path")
+                        ).get("skin_ratio") or 0.0) < 0.08
+                    ]
+                    if filtered_no_hand:
+                        result = filtered_no_hand
             else:
-                for _, _, extra_id in scored_extra[:2]:
+                for _, _, extra_id in scored_extra[:1]:
                     if len(result) < max(1, cap) and extra_id not in result:
                         result.append(extra_id)
     if "palm" in groups and handling and cap > 1 and groups["palm"][0]["id"] in result:
         # Give the clean, real hand precedence over close-up catalog photographs.
         result.remove(groups["palm"][0]["id"])
         result.insert(0, groups["palm"][0]["id"])
+    # If result already contains a clean real hand-in-palm photo (no text/arrows), drop any annotated
+    # infographic dimension chart so cloud models never hallucinate dimension stickers as packaging cards.
+    if len(result) > 1:
+        from app.services.product_continuity import inspect_product_image_visual_traits
+        by_id = {im["id"]: im for im in images if im.get("id")}
+        has_clean_hand_anchor = any(
+            float(inspect_product_image_visual_traits(by_id[rid].get("absolute_path") or by_id[rid].get("thumbnail_path")).get("skin_ratio") or 0.0) >= 0.12
+            and not inspect_product_image_visual_traits(by_id[rid].get("absolute_path") or by_id[rid].get("thumbnail_path")).get("has_outer_box_or_annotations")
+            and role(by_id[rid]) != "dimensions"
+            for rid in result if rid in by_id
+        )
+        if has_clean_hand_anchor:
+            pruned = [rid for rid in result if rid in by_id and role(by_id[rid]) != "dimensions"]
+            if pruned:
+                result = pruned
     if not result:
         return None
     return result[:max(1, cap)]

@@ -89,6 +89,8 @@ def _explicit_route(route):
 
 def _native_video_route(route, fallback):
     selected = ((route or {}).get('selected') or {}).get('service_snapshot') or fallback or {}
+    if selected.get('provider') == 'video_api' and selected.get('settings', {}).get('video_contract') == 'lk888-h3-v2':
+        return True
     return selected.get('provider') == 'comfyui' and (
         str(selected.get('model_id', '')).startswith('minimax_h3')
         or selected.get('settings', {}).get('workflow_profile') in {'native_h3_ref2va', 'native_h3_r2v'})

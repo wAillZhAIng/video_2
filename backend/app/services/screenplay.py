@@ -410,8 +410,33 @@ def generation_inputs(session, shot, settings, *, allow_no_visual_references=Fal
         visual_text = guide + '\n' + visual_text
     visual_text = remap_source_numbers(visual_text, mapping, references)
     action_text = remap_source_numbers(action_text, mapping, references)
+    import re as _re
+    # Strip negated packaging/prop phrases (e.g. "无外包装盒", "无塑料袋") before sending to video models
+    # so the pink-elephant effect never hallucinates bags/boxes onto bare products.
+    _NEG_PROP_RE = _re.compile(
+        r"[，,、；;\s]*(?:无|没有|不含|不带|严禁出现|禁止出现|不要出现?)"
+        r"(?:任何)?(?:透明|皱|外)?(?:包装盒|包装袋|包装|礼盒|纸盒|塑料袋|塑料膜|自封袋|垫纸|衬纸|标尺线?)"
+    )
+    visual_text = _NEG_PROP_RE.sub("", visual_text)
+    action_text = _NEG_PROP_RE.sub("", action_text)
+    if isinstance(prompt_project_context, dict):
+        prompt_project_context = json.loads(_NEG_PROP_RE.sub("", json.dumps(prompt_project_context, ensure_ascii=False)))
+    if _re.search(r"脆壳|薄壳|裂壳|裂纹|捏碎|压碎|脆裂", visual_text + "\n" + action_text):
+        visual_text = _re.sub(r"自然轻微回弹鼓起|轻微回弹鼓起|缓慢回弹鼓起|自然回弹鼓起|轻微回弹|回弹鼓起", "保持压实裂开的定型状态，绝不自行回弹或膨胀", visual_text)
+        action_text = _re.sub(r"自然轻微回弹鼓起|轻微回弹鼓起|缓慢回弹鼓起|自然回弹鼓起|轻微回弹|回弹鼓起", "保持压实裂开的定型状态，绝不自行回弹或膨胀", action_text)
+        _sb = (shot_product_state or {}).get('state_before')
+        _sa = (shot_product_state or {}).get('state_after')
+        if _sb == 'intact' and _sa in {'deforming', 'deformed'}:
+            visual_text = (
+                "【起始完好与定型铁律】本镜起始阶段产品100%忠于<Picture 1>的完整顺滑曲面外观，"
+                "随后随手指用力压入，外层薄壳沿受力点自然脆裂并露出内芯；松手后产品保持压实裂开的定型状态静止不动；"
+                "下方为干净纯粹的纯白大理石台面。\n"
+            ) + visual_text
     if product_references and len({ref['product_id'] for ref in product_references}) == 1:
-        scale = scale_line(visual_text, handling=hand_shot(visual_text))
+        from app.models import Project as _Project
+        _proj_obj = session.get(_Project, shot.project_id)
+        _scale_src = visual_text + '\n' + ((_proj_obj.source_text or '') if _proj_obj else '') + '\n' + json.dumps(project_context, ensure_ascii=False)
+        scale = scale_line(_scale_src, handling=hand_shot(visual_text))
         if scale:
             visual_text = scale + '\n' + visual_text
     prompt='\n'.join(['subject_definitions:',*definitions,'summary:',

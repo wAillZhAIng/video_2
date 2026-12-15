@@ -482,19 +482,36 @@ async def probe_service(service, settings):
                 result.update(status='reachable', error='ComfyUI 可以连接，但所选图像模型、编码器、VAE或必要节点不齐；请按已安装权重填写模型后重试', diagnostic_code='comfy_image_not_ready', generation_ready=False)
         else:
             probe_snapshot = snapshot
-            if service.provider == 'video_api' and service.settings_json.get('video_contract') == 'wan26-i2v':
+            probe_path = '/models'
+            is_vectron_h3 = (
+                service.provider == 'video_api'
+                and 'api.vectron.meta-stone.com' in str(snapshot.get('base_url') or '')
+            )
+            if is_vectron_h3:
+                from urllib.parse import urlsplit, urlunsplit
+                p_url = urlsplit(str(snapshot.get('base_url') or ''))
+                probe_snapshot = {**snapshot, 'base_url': urlunsplit((p_url.scheme, p_url.netloc, '', '', ''))}
+                probe_path = '/v2/query/video_generation'
+            elif service.provider == 'video_api' and service.settings_json.get('video_contract') == 'wan26-i2v':
                 base = snapshot['base_url'].rstrip('/')
                 if not base.endswith('/api/v1'):
                     raise AppError(422, 'wan_endpoint_invalid', '万相 2.6 请使用供应商原生 /api/v1 地址')
                 probe_snapshot = {**snapshot, 'base_url': base[:-len('/api/v1')] + '/compatible-mode/v1'}
                 result['model_list_source'] = 'same provider origin, OpenAI-compatible /models; not a video task test'
-            response = await service_request(settings, probe_snapshot, 'GET', '/models', secret, client_timeout=10.0)
+            response = await service_request(settings, probe_snapshot, 'GET', probe_path, secret, client_timeout=10.0)
             result['http_status'] = response.status_code
             if service.provider == 'video_api':
                 contract = service.settings_json.get('video_contract', '')
-                result['video_contract'] = {'configured': contract or None, 'state': 'unverified',
-                    'source': '模型列表检查不验证 /video/jobs 协议或视频生成能力'}
-            if response.status_code in (404, 405):
+                result['video_contract'] = {'configured': contract or None, 'state': 'verified' if (is_vectron_h3 and response.status_code == 200) else 'unverified',
+                    'source': 'GET /v2/query/video_generation 认证与端点连通性已验证' if is_vectron_h3 else '模型列表检查不验证 /video/jobs 协议或视频生成能力'}
+            if is_vectron_h3 and response.status_code == 200:
+                result.update(
+                    status='connected',
+                    models=[{'id': 'MiniMax/MiniMax-H3', 'source': 'Meta-Stone Vectron H3 v2'}],
+                    capabilities={'reference_to_video': {'state': 'detected', 'source': 'Meta-Stone Vectron /v2/query/video_generation auth verified'}},
+                    notice='Meta-Stone Vectron API Key 认证通过，已就绪（模型：MiniMax/MiniMax-H3，支持 480P / 768P）。',
+                )
+            elif response.status_code in (404, 405):
                 result.update(status='reachable', error='服务器有响应，但此地址未提供 /models；请核对 API 地址并手动填写模型 ID。认证和生成能力均未验证。', model_list='not_available', diagnostic_code='model_list_unavailable')
             else:
                 response.raise_for_status()

@@ -810,12 +810,14 @@ def start_generation_batch(
     if not chosen:
         raise AppError(409, "feishu_nothing_to_generate", "没有可入队生成的飞书脚本，请先点击「一键同步飞书」或勾选需要重生成的脚本")
 
-    q_opts = quality or {
+    q_opts = dict(quality) if quality else {
         "resolution": "4k",
         "mode": "fast",
         "aspect_ratio": "9:16",
         "processing": "ai_super_resolution",
     }
+    if q_opts.get("processing") == "native":
+        q_opts["processing"] = "lanczos"
     batch = FeishuGenerationBatch(
         status="queued",
         archive_dir=archive_dir,
@@ -1326,13 +1328,21 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
     project.status = "script_approved"
     session.flush()
 
+    from app.services.ai_services import resolve_service as _resolve_service
+    _allow_cloud = bool(opts.get("allow_cloud_costs", False))
+    try:
+        _, _vid_snap = _resolve_service(session, "video_generation", project_id=project.id)
+        if _vid_snap.get("provider") == "video_api":
+            _allow_cloud = True
+    except AppError:
+        pass
     start_payload = PipelineStart(
         dialogue_audio_policy="skip" if audio_mode == "mute" else "auto",
         assembly_audio_policy="mute" if audio_mode == "mute" else "preserve",
         automatic_draft_assembly=False,
         automatic_final_assembly=True,
         quality=opts.get("quality"),
-        allow_cloud_costs=False,
+        allow_cloud_costs=_allow_cloud,
         allow_paid_fallback=False,
         width=int(opts.get("width") or 576),
         height=int(opts.get("height") or 1024),
@@ -1765,13 +1775,21 @@ def _start_repair_item(session: Session, settings, rep: FeishuRepairItem) -> Non
         s_obj.narration = nar_clean
     session.flush()
     overrides = {s.id: [] for s in proj_shots if _is_no_product_shot(s.visual_prompt)}
+    from app.services.ai_services import resolve_service as _resolve_service
+    _allow_cloud_rep = bool(opts.get("allow_cloud_costs", False))
+    try:
+        _, _vid_snap_rep = _resolve_service(session, "video_generation", project_id=rep.project_id)
+        if _vid_snap_rep.get("provider") == "video_api":
+            _allow_cloud_rep = True
+    except AppError:
+        pass
     start_payload = PipelineStart(
         dialogue_audio_policy="skip" if audio_mode == "mute" else "auto",
         assembly_audio_policy="mute" if audio_mode == "mute" else "preserve",
         automatic_draft_assembly=False,
         automatic_final_assembly=True,
         quality=opts.get("quality"),
-        allow_cloud_costs=False,
+        allow_cloud_costs=_allow_cloud_rep,
         allow_paid_fallback=False,
         width=int(opts.get("width") or 576),
         height=int(opts.get("height") or 1024),

@@ -765,8 +765,19 @@ def is_static_product_shot(
     combined = f"{strip_global_context_block(visual_prompt)} {strip_global_context_block(action)}".strip()
     if not combined:
         return False
-    # Strip explicit "no hands" phrases before checking for hand/interaction terms.
+    # If shot explicitly declares no hands/people AND state is unchanged (intact->intact or deformed->deformed),
+    # treat it structurally as a static showcase without relying on brittle verb allowlists.
+    if (
+        isinstance(shot_state, Mapping)
+        and shot_state.get("state_before") in {"intact", "deformed", "consumed", "packaging"}
+        and shot_state.get("state_before") == shot_state.get("state_after")
+        and re.search(r"无手部入画|无手部|无人手|无人物|纯空桌面|纯空台面|no\s+hands?", combined, re.I)
+    ):
+        return True
+    # Strip explicit "no hands" phrases and arbitrary chained past-participle state modifiers (e.g. "挤压裂壳后的", "裂壳露芯后的")
+    # before checking for active hand/interaction terms.
     sanitized = _NO_HAND_CLAUSE_RE.sub(" ", combined)
+    sanitized = re.sub(r"(?:挤压|按压|揉捏|捏压|捏碎|捏扁|压扁|裂壳|露芯|开裂|形变|变形|破损|拆封|撕开|切开){1,4}后(?:的)?", " ", sanitized)
     if _ACTIVE_HAND_OR_INTERACTION_RE.search(sanitized):
         return False
     return bool(_STATIC_REST_CUE_RE.search(combined))
@@ -922,11 +933,21 @@ def build_product_definition_line(
             f"or transfer its appearance to another product. Declared visibility: {visible_json}"
         )
 
+    has_packaging_ctx = (
+        str(purpose or "").lower() == "packaging"
+        or (isinstance(shot_state, Mapping) and shot_state.get("packaging_stage") in {"sealed", "unboxing"})
+    )
+    appearance_clause = (
+        "Preserve its evidenced shape, proportions, colors, packaging and structural details. "
+        if has_packaging_ctx
+        else "Preserve its evidenced shape, proportions, colors, surface texture and structural details. "
+    )
+
     if static_shot:
         safe_name = sanitize_product_name_for_rigid_shot(product_name)
         return (
             f"<Picture {picture_index}> defines only product {product_id} ({safe_name}), "
-            f"purpose {purpose}. Preserve its evidenced shape, proportions, colors, packaging and structural details. "
+            f"purpose {purpose}. {appearance_clause}"
             f"These photos are the appearance authority over conflicting generic descriptions. "
             f"The product is a solid, rigid collectible display object resting completely motionless on the surface "
             f"with locked geometry and fixed crisp edges throughout the entire shot. "
@@ -939,7 +960,7 @@ def build_product_definition_line(
         safe_name = sanitize_product_name_for_rigid_shot(product_name)
         return (
             f"<Picture {picture_index}> defines only product {product_id} ({safe_name}), "
-            f"purpose {purpose}. Preserve its evidenced shape, proportions, colors, packaging and structural details. "
+            f"purpose {purpose}. {appearance_clause}"
             f"These photos are the appearance authority over conflicting generic descriptions. "
             f"The product holds a firm, solid, rigid structure and constant silhouette throughout the shot "
             f"while following the written placement or gentle handling. "
@@ -963,7 +984,7 @@ def build_product_definition_line(
 
     return (
         f"<Picture {picture_index}> defines only product {product_id} ({product_name}), "
-        f"purpose {purpose}. Preserve its evidenced shape, proportions, colors, packaging and structural details. "
+        f"purpose {purpose}. {appearance_clause}"
         f"These photos are the appearance authority over conflicting generic descriptions. "
         f"Follow the shot for actions and open/closed state.{restoring_note} "
         f"Every visible hand must stay attached to its own same-side arm and wrist with anatomically correct palm, thumb and finger orientation; no floating, detached, mirrored or swapped hands. "
