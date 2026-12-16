@@ -458,21 +458,13 @@ class Lk888H3Video:
         estimated = len(prompt.encode('utf-8')) + 8192
         for index, ref in enumerate(request.reference_assets, 1):
             mime, data = self._reference_data(ref)
-            if is_vectron and motion_refs:
-                ext = {'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp'}.get(mime, '.jpg')
-                file_id = await self._upload_vectron_file(snapshot, f'ref_img_{index}{ext}', mime, data)
-                content.append({'type': 'image_url', 'image_url': {'url': f'mm_file://{file_id}'}, 'role': 'reference_image'})
-                manifest.append({'picture_index': index, 'asset_id': ref.get('asset_id'), 'sha256': ref.get('sha256'),
-                                 'character_id': ref.get('character_id'), 'character_version_id': ref.get('character_version_id'),
-                                 'role': ref.get('role'), 'vectron_file_id': file_id})
-            else:
-                estimated += ((len(data) + 2) // 3) * 4 + 512
-                if estimated > self._max_body_bytes:
-                    raise AppError(422, 'lk888_request_too_large', '零度 H3 参考素材编码后超过请求上限；请减少或压缩参考图')
-                content.append({'type': 'image_url', 'image_url': {'url': 'data:' + mime + ';base64,' + base64.b64encode(data).decode('ascii')}, 'role': 'reference_image'})
-                manifest.append({'picture_index': index, 'asset_id': ref.get('asset_id'), 'sha256': ref.get('sha256'),
-                                 'character_id': ref.get('character_id'), 'character_version_id': ref.get('character_version_id'),
-                                 'role': ref.get('role')})
+            estimated += ((len(data) + 2) // 3) * 4 + 512
+            if estimated > self._max_body_bytes:
+                raise AppError(422, 'lk888_request_too_large', '零度 H3 参考素材编码后超过请求上限；请减少或压缩参考图')
+            content.append({'type': 'image_url', 'image_url': {'url': 'data:' + mime + ';base64,' + base64.b64encode(data).decode('ascii')}, 'role': 'reference_image'})
+            manifest.append({'picture_index': index, 'asset_id': ref.get('asset_id'), 'sha256': ref.get('sha256'),
+                             'character_id': ref.get('character_id'), 'character_version_id': ref.get('character_version_id'),
+                             'role': ref.get('role')})
         if is_vectron and motion_refs:
             for v_idx, mref in enumerate(motion_refs, 1):
                 clip_name, clip_bytes = self._prepare_reference_video(mref)
