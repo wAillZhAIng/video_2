@@ -389,11 +389,21 @@ class Lk888H3Video:
             raise AppError(502, 'vectron_file_upload_failed', f'Vectron 上传参考素材失败（HTTP {response.status_code}）：{detail}')
         try:
             payload = response.json()
-            file_id = str(payload.get('id') or '').strip()
+            file_obj = payload.get('file') if isinstance(payload, dict) and isinstance(payload.get('file'), dict) else {}
+            data_obj = payload.get('data') if isinstance(payload, dict) and isinstance(payload.get('data'), dict) else {}
+            raw_id = (
+                (payload.get('id') if isinstance(payload, dict) else None)
+                or (payload.get('file_id') if isinstance(payload, dict) else None)
+                or file_obj.get('file_id')
+                or file_obj.get('id')
+                or data_obj.get('file_id')
+                or data_obj.get('id')
+            )
+            file_id = str(raw_id).strip() if raw_id is not None else ''
             if not file_id:
-                raise ValueError('missing id')
+                raise ValueError(f'missing id in {response.text[:300]}')
         except (ValueError, TypeError) as error:
-            raise AppError(502, 'vectron_file_upload_failed', 'Vectron 上传响应缺少有效 file_id') from error
+            raise AppError(502, 'vectron_file_upload_failed', f'Vectron 上传响应缺少有效 file_id：{error}') from error
         _VECTRON_FILE_CACHE[digest] = file_id
         return file_id
 
