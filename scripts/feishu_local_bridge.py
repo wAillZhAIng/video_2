@@ -59,9 +59,9 @@ CODEX_CANDIDATES = [
     r"C:\Users\MSI\.codex\plugins\.plugin-appserver\codex.exe",
 ]
 FFMPEG_DIRS = [
-    r"E:\ComfyUI",
-    r"D:\Cache\Temp\jellyfish-rea-bin",
     r"D:\codex项目\guoshen_desktop\assets\bin",
+    r"D:\Cache\Temp\jellyfish-rea-bin",
+    r"E:\ComfyUI",
 ]
 VENV_SCRIPTS = SYNC_DIR_DEFAULT / ".venv" / "Scripts"
 
