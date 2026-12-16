@@ -1378,6 +1378,16 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
         pass
     _fallback_ar = shots[0].aspect_ratio if shots else "9:16"
     _verified_quality = _safe_verified_quality(opts.get("quality"), _fallback_ar)
+    import re as _re_shield
+    _CLOSEUP_SHIELD_RE = _re_shield.compile(
+        r"手掌已稳稳托住|左手掌心[^。；;\n]{0,12}托|双手细节|近景展示|特写展示|展示[^。；;\n]{0,10}(?:结构|外观|细节|厚度|侧壁)|贴墙效果|壁挂安装"
+    )
+    _PROJECTION_REVEAL_RE = _re_shield.compile(r"点亮|亮起|投影出|投射出|耶稣剪影|暖金(?:色)?光晕|绽放")
+
+    def _shield_competitor_closeup(vp: str | None) -> bool:
+        t = str(vp or "")
+        return bool(_CLOSEUP_SHIELD_RE.search(t)) and not bool(_PROJECTION_REVEAL_RE.search(t))
+
     start_payload = PipelineStart(
         dialogue_audio_policy="skip" if audio_mode == "mute" else "auto",
         assembly_audio_policy="mute" if audio_mode == "mute" else "preserve",
@@ -1392,7 +1402,11 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
         shot_reference_video_overrides=(
             {s.id: [] for s in shots}
             if (_allow_cloud and not _is_vectron_cloud)
-            else {s.id: [] for s in shots if _is_no_product_shot(s.visual_prompt)}
+            else {
+                s.id: []
+                for s in shots
+                if _is_no_product_shot(s.visual_prompt) or _shield_competitor_closeup(s.visual_prompt)
+            }
         ),
         auto_tier_routing=bool(opts.get("auto_tier_routing", True)),
         auto_carryover_frame=bool(opts.get("auto_carryover_frame", True)),
