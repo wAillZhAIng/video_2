@@ -215,8 +215,10 @@ def inspect_product_image_visual_traits(image_path: str | Path | None) -> dict[s
         fg_edge_complexity = float(np.mean(grad[fg_mask])) if np.any(fg_mask) else 0.0
 
         is_clean_studio = bool(white_border_ratio >= 0.60 and skin_ratio < 0.14)
+        # Only flag true video-frame screenshots (16:9 / 9:16 aspect ratio >= 1.45 without white studio border);
+        # never misclassify square 1:1 / 3:4 warm-lit lamp, amber, gold, or wood product photos as "skin screenshots".
         is_hand_or_video_screenshot = bool(
-            white_border_ratio < 0.35 and (skin_ratio >= 0.16 or ar >= 1.45)
+            white_border_ratio < 0.35 and ar >= 1.45
         )
         has_outer_box_or_annotations = bool(
             is_clean_studio and (dark_outer_ratio >= 0.0025 or dark_on_white_ratio >= 0.00025)
