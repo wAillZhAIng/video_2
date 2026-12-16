@@ -973,7 +973,11 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
     try:
         from app.services.ai_services import resolve_service as _resolve_vid_svc
         _, _active_vid_snap = _resolve_vid_svc(session, "video_generation")
-        if _active_vid_snap.get("provider") == "video_api":
+        _is_vectron_api = (
+            _active_vid_snap.get("provider") == "video_api"
+            and "api.vectron.meta-stone.com" in str(_active_vid_snap.get("base_url") or "")
+        )
+        if _active_vid_snap.get("provider") == "video_api" and not _is_vectron_api:
             ref_video_mode = "none"
     except AppError:
         pass
@@ -1364,10 +1368,12 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
         return {"resolution": "720p", "mode": "fast", "aspect_ratio": fallback_ratio, "processing": "lanczos"}
 
     _allow_cloud = bool(opts.get("allow_cloud_costs", False))
+    _is_vectron_cloud = False
     try:
         _, _vid_snap = _resolve_service(session, "video_generation", project_id=project.id)
         if _vid_snap.get("provider") == "video_api":
             _allow_cloud = True
+            _is_vectron_cloud = "api.vectron.meta-stone.com" in str(_vid_snap.get("base_url") or "")
     except AppError:
         pass
     _fallback_ar = shots[0].aspect_ratio if shots else "9:16"
@@ -1385,7 +1391,7 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
         max_retries=2,
         shot_reference_video_overrides=(
             {s.id: [] for s in shots}
-            if _allow_cloud
+            if (_allow_cloud and not _is_vectron_cloud)
             else {s.id: [] for s in shots if _is_no_product_shot(s.visual_prompt)}
         ),
         auto_tier_routing=bool(opts.get("auto_tier_routing", True)),

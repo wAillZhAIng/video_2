@@ -1126,7 +1126,7 @@ async def generate_for_shot(
     if expected_reference_fingerprint is not None and expected_reference_fingerprint != native_reference_fingerprint:
         raise AppError(409, 'reference_video_snapshot_mismatch', '本次提交的参考视频冻结快照不匹配，未发送生成请求')
     if motion_references:
-        if settings.h3_demo_mode or provider.name!='comfyui_h3':
+        if settings.h3_demo_mode or provider.name not in {'comfyui_h3', 'cloud_lk888_h3_v2'}:
             raise AppError(409,'native_reference_video_provider_unsupported','所选服务未实现 MiniMax H3 原生参考视频；未提交或退回纯文本生成')
         if frozen_retry_input is None:
             require_project_reference_access(session, shot.project_id, motion_references)

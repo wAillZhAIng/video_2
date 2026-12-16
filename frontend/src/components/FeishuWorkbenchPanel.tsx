@@ -83,7 +83,7 @@ export function FeishuWorkbenchPanel({
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [forceRerun, setForceRerun] = useState(false);
-  const [scriptSource, setScriptSource] = useState<'product_images' | 'reference_video'>('product_images');
+  const [scriptSource, setScriptSource] = useState<'product_images' | 'reference_video'>('reference_video');
   const [engineChoice, setEngineChoice] = useState<'antigravity' | 'codex'>('codex');
   const [engineTouched, setEngineTouched] = useState(false);
   const [previewItems, setPreviewItems] = useState<Row[]>([]);

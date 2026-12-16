@@ -10,6 +10,8 @@ import base64
 import hashlib
 import json
 import re
+import subprocess
+import tempfile
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -20,6 +22,9 @@ from PIL import Image, UnidentifiedImageError
 from app.core.errors import AppError
 from app.services.ai_services import download_public_video, service_request
 from app.services.providers import JobAccepted
+
+_VECTRON_FILE_CACHE: dict[str, str] = {}
+_VECTRON_MAX_UPLOAD_BYTES = 30 * 1024 * 1024
 
 
 def _compact_placeholder_contacts(prompt: str):
@@ -308,14 +313,104 @@ class Lk888H3Video:
                 pass
         return mime, data
 
+    def _prepare_reference_video(self, ref: dict) -> tuple[str, bytes]:
+        """Trim/transcode a motion reference video to a Vectron-compliant H.264 MP4 (2-15s, <=30 MiB)."""
+        try:
+            src_path = Path(ref['absolute_path'])
+            if not src_path.is_file():
+                raise FileNotFoundError(str(src_path))
+        except (KeyError, TypeError, OSError) as error:
+            raise AppError(409, 'reference_video_unreadable', '参考视频无法读取，请检查素材') from error
+
+        start = max(0.0, float(ref.get('trim_start_seconds') or 0.0))
+        src_dur = float(ref.get('source_duration_seconds') or 0.0)
+        end_raw = ref.get('trim_end_seconds')
+        end = float(end_raw) if end_raw is not None else src_dur
+        if end <= start:
+            end = src_dur if src_dur > start else start + 5.0
+        dur = end - start
+        if dur > 14.5:
+            dur = 14.5
+        if dur < 2.0:
+            dur = min(2.0, max(2.0, src_dur - start)) if src_dur >= 2.0 else 2.0
+
+        needs_trim = (
+            start > 0.05
+            or (src_dur > 0 and (end < src_dur - 0.1 or src_dur > 14.8))
+            or src_path.stat().st_size > _VECTRON_MAX_UPLOAD_BYTES
+            or src_path.suffix.lower() != '.mp4'
+        )
+        if not needs_trim:
+            return src_path.name or 'reference.mp4', src_path.read_bytes()
+
+        ffmpeg = getattr(self.settings, 'ffmpeg_path', None) or 'ffmpeg'
+        with tempfile.TemporaryDirectory(prefix='vectron_refvid_') as td:
+            out_mp4 = Path(td) / 'ref_clip.mp4'
+            cmd = [
+                str(ffmpeg), '-y',
+                '-ss', f'{start:.3f}',
+                '-i', str(src_path),
+                '-t', f'{dur:.3f}',
+                '-c:v', 'libx264', '-preset', 'fast', '-crf', '23',
+                '-pix_fmt', 'yuv420p',
+                '-c:a', 'aac', '-b:a', '128k',
+                '-movflags', '+faststart',
+                str(out_mp4),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            if proc.returncode != 0 or not out_mp4.is_file():
+                err_tail = (proc.stderr or '')[-300:]
+                raise AppError(422, 'vectron_ref_video_trim_failed', f'参考视频裁剪转码失败：{err_tail}')
+            data = out_mp4.read_bytes()
+        if len(data) > _VECTRON_MAX_UPLOAD_BYTES:
+            raise AppError(422, 'vectron_ref_video_too_large', '裁剪后的参考视频超过 Vectron 30 MB 上传上限')
+        return f'ref_{int(round(start*10))}_{int(round((start+dur)*10))}.mp4', data
+
+    async def _upload_vectron_file(self, snapshot: dict, filename: str, mime: str, data: bytes) -> str:
+        digest = hashlib.sha256(data).hexdigest()
+        cached = _VECTRON_FILE_CACHE.get(digest)
+        if cached:
+            return cached
+        try:
+            response = await service_request(
+                self.settings,
+                snapshot,
+                'POST',
+                '/v1/h3/files/upload',
+                self.secret,
+                data={'purpose': 'video_generation_input'},
+                files={'file': (filename, data, mime)},
+                client_timeout=180.0,
+            )
+        except httpx.TransportError as error:
+            raise AppError(502, 'vectron_file_upload_failed', f'Vectron 上传参考素材网络异常：{error}') from error
+        if response.status_code >= 400:
+            detail = (response.text or '').strip()[:300]
+            raise AppError(502, 'vectron_file_upload_failed', f'Vectron 上传参考素材失败（HTTP {response.status_code}）：{detail}')
+        try:
+            payload = response.json()
+            file_id = str(payload.get('id') or '').strip()
+            if not file_id:
+                raise ValueError('missing id')
+        except (ValueError, TypeError) as error:
+            raise AppError(502, 'vectron_file_upload_failed', 'Vectron 上传响应缺少有效 file_id') from error
+        _VECTRON_FILE_CACHE[digest] = file_id
+        return file_id
+
     async def submit(self, request):
         snapshot = self._origin_snapshot()
+        is_vectron = urlsplit(snapshot['base_url']).hostname == 'api.vectron.meta-stone.com'
         if self.snapshot.get('model_id') not in self._model_names:
             raise AppError(422, 'lk888_h3_model_invalid', '零度 H3 请使用 minimax-h3；其他型号须经独立适配')
-        if getattr(request, 'motion_references', []):
+        motion_refs = list(getattr(request, 'motion_references', []) or [])
+        if motion_refs and not is_vectron:
             raise AppError(422, 'lk888_motion_unsupported', '此接口尚未接入视频动作参考，未忽略该素材或提交任务')
+        if len(motion_refs) > 3:
+            raise AppError(422, 'lk888_motion_limit', 'MiniMax H3 最多接受 3 段参考视频')
         if len(request.reference_assets) > 9:
             raise AppError(422, 'lk888_reference_count', '零度 H3 最多接受 9 张已锁定参考图，不会自动丢弃其他参考素材')
+        if len(request.reference_assets) + len(motion_refs) > 12:
+            raise AppError(422, 'lk888_mixed_limit', 'MiniMax H3 多模态参考素材合计不能超过 12 个')
         if not isinstance(request.prompt, str) or not request.prompt.strip():
             raise AppError(422, 'lk888_prompt_invalid', '零度 H3 必须填写非空画面提示词')
         negative = request.negative_prompt or ''
@@ -340,7 +435,6 @@ class Lk888H3Video:
         # The relay accepts named resolution tiers rather than arbitrary pixels.
         # Never silently lower the user's selected target; decoded output still
         # needs verification because the service controls its final dimensions.
-        is_vectron = urlsplit(snapshot['base_url']).hostname == 'api.vectron.meta-stone.com'
         if is_vectron:
             resolution = '480P' if min(width, height) <= 520 else '768P'
         else:
@@ -350,16 +444,38 @@ class Lk888H3Video:
                            'MiniMax H3 请选择短边为 480、768、1080、1440 或 2160 像素的输出档位；不会静默更改分辨率')
         content = [{'type': 'text', 'text': prompt}]
         manifest = []
+        motion_manifest = []
         estimated = len(prompt.encode('utf-8')) + 8192
         for index, ref in enumerate(request.reference_assets, 1):
             mime, data = self._reference_data(ref)
-            estimated += ((len(data) + 2) // 3) * 4 + 512
-            if estimated > self._max_body_bytes:
-                raise AppError(422, 'lk888_request_too_large', '零度 H3 参考素材编码后超过请求上限；请减少或压缩参考图')
-            content.append({'type': 'image_url', 'image_url': {'url': 'data:' + mime + ';base64,' + base64.b64encode(data).decode('ascii')}, 'role': 'reference_image'})
-            manifest.append({'picture_index': index, 'asset_id': ref.get('asset_id'), 'sha256': ref.get('sha256'),
-                             'character_id': ref.get('character_id'), 'character_version_id': ref.get('character_version_id'),
-                             'role': ref.get('role')})
+            if is_vectron and motion_refs:
+                ext = {'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp'}.get(mime, '.jpg')
+                file_id = await self._upload_vectron_file(snapshot, f'ref_img_{index}{ext}', mime, data)
+                content.append({'type': 'image_url', 'image_url': {'url': f'mm_file://{file_id}'}, 'role': 'reference_image'})
+                manifest.append({'picture_index': index, 'asset_id': ref.get('asset_id'), 'sha256': ref.get('sha256'),
+                                 'character_id': ref.get('character_id'), 'character_version_id': ref.get('character_version_id'),
+                                 'role': ref.get('role'), 'vectron_file_id': file_id})
+            else:
+                estimated += ((len(data) + 2) // 3) * 4 + 512
+                if estimated > self._max_body_bytes:
+                    raise AppError(422, 'lk888_request_too_large', '零度 H3 参考素材编码后超过请求上限；请减少或压缩参考图')
+                content.append({'type': 'image_url', 'image_url': {'url': 'data:' + mime + ';base64,' + base64.b64encode(data).decode('ascii')}, 'role': 'reference_image'})
+                manifest.append({'picture_index': index, 'asset_id': ref.get('asset_id'), 'sha256': ref.get('sha256'),
+                                 'character_id': ref.get('character_id'), 'character_version_id': ref.get('character_version_id'),
+                                 'role': ref.get('role')})
+        if is_vectron and motion_refs:
+            for v_idx, mref in enumerate(motion_refs, 1):
+                clip_name, clip_bytes = self._prepare_reference_video(mref)
+                v_file_id = await self._upload_vectron_file(snapshot, clip_name, 'video/mp4', clip_bytes)
+                content.append({'type': 'video_url', 'video_url': {'url': f'mm_file://{v_file_id}'}, 'role': 'reference_video'})
+                motion_manifest.append({
+                    'video_index': v_idx,
+                    'video_id': mref.get('video_id'),
+                    'trim_start_seconds': mref.get('trim_start_seconds'),
+                    'trim_end_seconds': mref.get('trim_end_seconds'),
+                    'vectron_file_id': v_file_id,
+                    'bytes': len(clip_bytes),
+                })
         request_model = 'MiniMax/MiniMax-H3' if is_vectron else 'MiniMax-H3'
         body = {'model': request_model, 'content': content, 'resolution': resolution,
                 'duration': int(duration), 'ratio': request.aspect_ratio}
@@ -383,12 +499,12 @@ class Lk888H3Video:
         if not isinstance(identifier, str) or not self._task_id.fullmatch(identifier):
             raise AppError(502, 'cloud_submission_unknown', '零度 H3 已响应但未返回有效任务 ID；请核对原任务，未自动重提')
         return JobAccepted(identifier, 'queued', metadata={
-            'workflow': 'vectron-minimax-h3-v2-reference-image' if is_vectron else 'lk888-minimax-h3-v2-reference-image', 'provider': self.name, 'mode': 'cloud',
+            'workflow': ('vectron-minimax-h3-v2-multimodal' if (is_vectron and motion_manifest) else ('vectron-minimax-h3-v2-reference-image' if is_vectron else 'lk888-minimax-h3-v2-reference-image')), 'provider': self.name, 'mode': 'cloud',
             'request_model': request_model, 'configured_model': self.snapshot['model_id'],
             'seed_applied': False, 'negative_prompt_applied': bool(negative.strip()),
             'negative_prompt_method': 'included in prompt as natural-language avoidance instruction',
             'request_resolution': resolution, 'requested_width': width, 'requested_height': height,
-            'actual_dimensions_unverified': True, 'reference_uploads': manifest, **prompt_receipt,
+            'actual_dimensions_unverified': True, 'reference_uploads': manifest, 'motion_reference_uploads': motion_manifest, **prompt_receipt,
         })
 
     async def get_job(self, identifier):
