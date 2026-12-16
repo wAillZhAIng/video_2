@@ -423,10 +423,18 @@ def generation_inputs(session, shot, settings, *, allow_no_visual_references=Fal
         r"[，,、；;\s]*(?:无|没有|不含|不带|严禁出现|禁止出现|不要出现?)"
         r"(?:任何)?(?:透明|皱|外)?(?:包装盒|包装袋|包装|礼盒|纸盒|塑料袋|塑料膜|自封袋|垫纸|衬纸|标尺线?)"
     )
-    visual_text = _NEG_PROP_RE.sub("", visual_text)
-    action_text = _NEG_PROP_RE.sub("", action_text)
+    _BGM_CLAUSE_RE = _re.compile(
+        r"[^。；;\n]*?(?:背景音乐|配乐|纯音乐|BGM|BPM|钢琴与?弦乐|钢琴曲|弦乐|吉他|鼓点|旋律|音乐垫底|soundtrack)[^。；;\n]*[。；;，,]?",
+        _re.IGNORECASE,
+    )
+    visual_text = _BGM_CLAUSE_RE.sub("", _NEG_PROP_RE.sub("", visual_text))
+    action_text = _BGM_CLAUSE_RE.sub("", _NEG_PROP_RE.sub("", action_text))
     if isinstance(prompt_project_context, dict):
-        prompt_project_context = json.loads(_NEG_PROP_RE.sub("", json.dumps(prompt_project_context, ensure_ascii=False)))
+        _cleaned_ctx = _BGM_CLAUSE_RE.sub("", _NEG_PROP_RE.sub("", json.dumps(prompt_project_context, ensure_ascii=False)))
+        try:
+            prompt_project_context = json.loads(_cleaned_ctx)
+        except Exception:
+            pass
     if _re.search(r"脆壳|薄壳|裂壳|裂纹|捏碎|压碎|脆裂", visual_text + "\n" + action_text):
         visual_text = _re.sub(r"自然轻微回弹鼓起|轻微回弹鼓起|缓慢回弹鼓起|自然回弹鼓起|轻微回弹|回弹鼓起", "保持压实裂开的定型状态，绝不自行回弹或膨胀", visual_text)
         action_text = _re.sub(r"自然轻微回弹鼓起|轻微回弹鼓起|缓慢回弹鼓起|自然回弹鼓起|轻微回弹|回弹鼓起", "保持压实裂开的定型状态，绝不自行回弹或膨胀", action_text)

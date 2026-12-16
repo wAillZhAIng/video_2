@@ -1188,6 +1188,7 @@ async def _video(app, session, settings, run, entry, dispatch):
         job, _ = await generate_for_shot(Request({'type': 'http', 'app': app}), session, shot,
             GenerationRequest(service_id=snapshot['service_id'], model_id=snapshot['model_id'], seed=entry['seed'], prompt_override=options.get('prompt_overrides',{}).get(shot.id),
             parameters={**route_parameters,'width': width, 'height': height, 'requested_mode': 'real', **quality_overrides,
+                        **({'generate_audio': False, 'assembly_audio_policy': 'mute'} if options.get('assembly_audio_policy') == 'mute' else {}),
                         **({'carryover_frame_path': carryover_frame} if carryover_frame else {}),
                         **({'carryover_source_video_id': expected_carryover_video_id} if (carryover_frame and expected_carryover_video_id) else {}),
                         'reference_videos': effective_references,

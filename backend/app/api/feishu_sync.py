@@ -42,7 +42,7 @@ class GenerateBatchRequest(BaseModel):
     quality: dict[str, Any] | None = None
     width: int = Field(default=576, ge=256, le=3840)
     height: int = Field(default=1024, ge=256, le=3840)
-    audio_mode: Literal["ambient_only", "mute", "auto"] = "ambient_only"
+    audio_mode: Literal["ambient_only", "mute", "auto"] = "mute"
     reference_video_mode: Literal["action_shot", "none", "combined"] = "action_shot"
     auto_tier_routing: bool = True
 

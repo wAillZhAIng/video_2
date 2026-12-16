@@ -761,7 +761,7 @@ def start_generation_batch(
     quality: dict[str, Any] | None = None,
     width: int = 576,
     height: int = 1024,
-    audio_mode: str = "ambient_only",
+    audio_mode: str = "mute",
     reference_video_mode: str = "action_shot",
     auto_tier_routing: bool = True,
 ) -> dict[str, Any]:
@@ -828,7 +828,7 @@ def start_generation_batch(
             "quality": q_opts,
             "width": width,
             "height": height,
-            "audio_mode": audio_mode if audio_mode in {"ambient_only", "mute", "auto"} else "ambient_only",
+            "audio_mode": audio_mode if audio_mode in {"ambient_only", "mute", "auto"} else "mute",
             "reference_video_mode": reference_video_mode if reference_video_mode in {"action_shot", "none", "combined"} else "action_shot",
             "auto_tier_routing": bool(auto_tier_routing),
         },
@@ -965,9 +965,9 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
 
     scoped_qihao75 = is_scoped_qihao75_record(rec)
     opts = dict(batch.options_json or {})
-    audio_mode = "mute" if scoped_qihao75 else str(opts.get("audio_mode") or "ambient_only")
+    audio_mode = "mute" if scoped_qihao75 else str(opts.get("audio_mode") or "mute")
     if audio_mode not in {"ambient_only", "mute", "auto"}:
-        audio_mode = "ambient_only"
+        audio_mode = "mute"
     _raw_mode = str(opts.get("reference_video_mode") or "")
     ref_video_mode = _raw_mode if _raw_mode in {"none", "combined"} else "action_shot"
     try:
@@ -1778,7 +1778,7 @@ def _start_repair_item(session: Session, settings, rep: FeishuRepairItem) -> Non
         .limit(1)
     )
     scoped_qihao75_rep = bool(((latest_script.parsed_json if latest_script else None) or {}).get("qihao75_full_audio", {}).get("enabled"))
-    audio_mode = "mute" if scoped_qihao75_rep else str(opts.get("audio_mode") or "ambient_only")
+    audio_mode = "mute" if scoped_qihao75_rep else str(opts.get("audio_mode") or "mute")
     shot_ids = list(rep.shot_ids_json or [])
     if not shot_ids:
         shot_ids = [

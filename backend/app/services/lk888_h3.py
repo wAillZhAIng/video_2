@@ -335,10 +335,7 @@ class Lk888H3Video:
             dur = min(2.0, max(2.0, src_dur - start)) if src_dur >= 2.0 else 2.0
 
         needs_trim = (
-            start > 0.05
-            or (src_dur > 0 and (end < src_dur - 0.1 or src_dur > 14.8))
-            or src_path.stat().st_size > _VECTRON_MAX_UPLOAD_BYTES
-            or src_path.suffix.lower() != '.mp4'
+            True  # Always strip audio (-an) and normalize H.264/MP4 so reference video BGM never leaks into MiniMax H3
         )
         if not needs_trim:
             return src_path.name or 'reference.mp4', src_path.read_bytes()
@@ -353,7 +350,7 @@ class Lk888H3Video:
                 '-t', f'{dur:.3f}',
                 '-c:v', 'libx264', '-preset', 'fast', '-crf', '23',
                 '-pix_fmt', 'yuv420p',
-                '-c:a', 'aac', '-b:a', '128k',
+                '-an',
                 '-movflags', '+faststart',
                 str(out_mp4),
             ]
@@ -481,6 +478,11 @@ class Lk888H3Video:
         request_model = 'MiniMax/MiniMax-H3' if is_vectron else 'MiniMax-H3'
         body = {'model': request_model, 'content': content, 'resolution': resolution,
                 'duration': int(duration), 'ratio': request.aspect_ratio}
+        if is_vectron and (
+            request.parameters.get('generate_audio') is False
+            or request.parameters.get('assembly_audio_policy') == 'mute'
+        ):
+            body['generate_audio'] = False
         if len(json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) > self._max_body_bytes:
             raise AppError(422, 'lk888_request_too_large', '零度 H3 请求超过 64 MB；请减少或压缩参考图')
         try:
