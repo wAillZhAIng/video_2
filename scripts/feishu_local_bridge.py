@@ -73,7 +73,11 @@ def log(msg: str) -> None:
 
 def build_tool_env() -> dict[str, str]:
     env = dict(os.environ)
-    extra = [str(VENV_SCRIPTS)] + [d for d in FFMPEG_DIRS if Path(d).is_dir()]
+    extra = [str(VENV_SCRIPTS)]
+    fallback_venv = Path(r"E:\feishu_sync\.venv\Scripts")
+    if fallback_venv.is_dir() and str(fallback_venv) not in extra:
+        extra.append(str(fallback_venv))
+    extra += [d for d in FFMPEG_DIRS if Path(d).is_dir()]
     env["PATH"] = os.pathsep.join(extra + [env.get("PATH", "")])
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env["PYTHONUTF8"] = "1"
@@ -81,9 +85,16 @@ def build_tool_env() -> dict[str, str]:
 
 
 def find_rea_video_exe() -> str | None:
-    cand = VENV_SCRIPTS / "rea-video.exe"
-    if cand.is_file():
-        return str(cand)
+    for cand in (
+        VENV_SCRIPTS / "rea-video.exe",
+        Path(r"E:\feishu_sync\.venv\Scripts\rea-video.exe"),
+        Path(sys.executable).parent / "rea-video.exe",
+    ):
+        try:
+            if cand.is_file():
+                return str(cand)
+        except OSError:
+            continue
     return shutil.which("rea-video")
 
 
