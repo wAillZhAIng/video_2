@@ -423,6 +423,10 @@ class Lk888H3Video:
         negative = request.negative_prompt or ''
         if not isinstance(negative, str):
             raise AppError(422, 'lk888_prompt_invalid', '负面提示词格式无效')
+        if is_vectron and request.parameters.get('generate_audio') is not False:
+            no_bgm_neg = 'background music, BGM, soundtrack, piano, strings, guitar, drums, melody, singing, musical instruments'
+            if 'background music' not in negative.lower():
+                negative = (negative.rstrip(',; ') + ', ' + no_bgm_neg).lstrip(', ')
         prompt, prompt_receipt = _adapt_prompt(request.prompt, negative)
         duration = request.duration_seconds
         if isinstance(duration, bool) or not isinstance(duration, (int, float)) or duration <= 0:
