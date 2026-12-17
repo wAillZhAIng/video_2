@@ -617,9 +617,8 @@ def build_antigravity_batch_prompt_replicate(
    - 每镜附带 `产品状态：...`（`盒装` / `开盒` / `完好` / `形变中` / `已形变` / `已消耗` / `回弹复原`，支持 `A -> B`），仅连续形变跨镜延续时填写相同 `连续组：...`。
 4. **零审批阻塞规则**：
    - {read_rule}
-   - **禁止调用 `run_command`**；
-   - **禁止向 `<Artifact Directory Path>/scratch/` 以外的任何路径调用 `write_file` / `edit_file`**（写外部路径会触发人工审批弹窗卡住流程！）；
-   - 每完成第 `i` 条记录后，**立即**调用 `write_file`（`Overwrite=true`，**不要提供 `ArtifactMetadata`**）把严格合法的 UTF-8 JSON 写入你当前对话目录的 `<Artifact Directory Path>/scratch/scripts_<record_id>.json`（注意把 `<Artifact Directory Path>` 替换为你本会话真实的 Artifact Directory Path，例如 `C:\\Users\\MSI\\.gemini\\antigravity\\brain\\<你的Conversation ID>\\scratch\\scripts_<record_id>.json`），JSON 结构如下：
+   - **禁止调用 `run_command`，禁止调用 `write_file` 或 `edit_file`**（写 `.gemini` 目录会触发系统保护边界拒权，写外部路径会触发审批弹窗卡住流程！）；
+   - 请按 1 -> {len(pending_rows)} 顺序阅读每条记录的参考资料与参考图后，**直接在你的最终回复正文中，为每一条记录各输出一个独立的严格合法 UTF-8 ```json ... ``` 代码块**（共 {len(pending_rows)} 个代码块，不要合并进同一个 JSON，不要在 JSON 内写注释，每块必须包含对应的 `"record_id"`），JSON 结构如下：
 ```json
 {{
   "record_id": "<该条记录的 record_id>",
@@ -630,7 +629,7 @@ def build_antigravity_batch_prompt_replicate(
   ]
 }}
 ```
-   - 写入完第 `i` 条的 `scripts_<record_id>.json` 后，立刻在下一轮继续处理第 `i+1` 条，直至全部 {len(pending_rows)} 条均落盘完成。{single_note}
+   - 桥接程序会自动从你的回复正文中提取全部 {len(pending_rows)} 个 JSON 并回写飞书，无需写任何本地文件。{single_note}
 """
 
 
@@ -782,9 +781,8 @@ def build_antigravity_batch_prompt(
    - 每镜附带 `产品状态：...`（`盒装` / `开盒` / `完好` / `形变中` / `已形变` / `已消耗` / `回弹复原`，支持 `A -> B`），仅连续形变跨镜延续时填写相同 `连续组：...`。
 4. **零审批阻塞规则**：
    - 请**只使用 `read_file`** 仔细查看每条记录的全部产品参考图；
-   - **禁止调用 `run_command`**；
-   - **禁止向 `<Artifact Directory Path>/scratch/` 以外的任何路径调用 `write_file` / `edit_file`**（写外部路径会触发人工审批弹窗卡住流程！）；
-   - 每完成第 `i` 条记录后，**立即**调用 `write_file`（`Overwrite=true`，**不要提供 `ArtifactMetadata`**）把严格合法的 UTF-8 JSON 写入你当前对话目录的 `<Artifact Directory Path>/scratch/scripts_<record_id>.json`（注意把 `<Artifact Directory Path>` 替换为你本会话真实的 Artifact Directory Path，例如 `C:\\\\Users\\\\MSI\\\\.gemini\\\\antigravity\\\\brain\\\\<你的Conversation ID>\\\\scratch\\\\scripts_<record_id>.json`），JSON 结构如下：
+   - **禁止调用 `run_command`，禁止调用 `write_file` 或 `edit_file`**（写 `.gemini` 目录会触发系统保护边界拒权，写外部路径会触发审批弹窗卡住流程！）；
+   - 请按 1 -> {len(pending_rows)} 顺序看完每条记录的产品参考图后，**直接在你的最终回复正文中，为每一条记录各输出一个独立的严格合法 UTF-8 ```json ... ``` 代码块**（共 {len(pending_rows)} 个代码块，不要合并进同一个 JSON，不要在 JSON 内写注释，每块必须包含对应的 `"record_id"`），JSON 结构如下：
 ```json
 {{
   "record_id": "<该条记录的 record_id>",
@@ -795,7 +793,7 @@ def build_antigravity_batch_prompt(
   ]
 }}
 ```
-   - 写入完第 `i` 条的 `scripts_<record_id>.json` 后，立刻在下一轮继续处理第 `i+1` 条，直至全部 {len(pending_rows)} 条均落盘完成。{single_note}
+   - 桥接程序会自动从你的回复正文中提取全部 {len(pending_rows)} 个 JSON 并回写飞书，无需写任何本地文件。{single_note}
 """
 
 
