@@ -1313,7 +1313,9 @@ def _queue_automatic_render(session, settings, run, nodes, *, retry=False):
     if target:
         policy['target'] = target
         if timeline.get('background_music') and not timeline.get('music_service_snapshot'):
-            raise AppError(409, 'music_service_not_configured', '剧本要求背景音乐，请配置本地背景音乐服务后重试成片')
+            # No local BGM service is configured (we strictly keep physical foley / zero BGM);
+            # drop stray script music cues instead of aborting final assembly after all shots succeeded.
+            timeline['background_music'] = []
     timeline[mode] = policy
     assembly=m.Assembly(project_id=run.project_id,name='自动成片' if target else '自动生成草稿（待人工审核）',timeline_json=timeline)
     session.add(assembly);session.flush()
