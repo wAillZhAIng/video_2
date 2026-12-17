@@ -1379,17 +1379,17 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
     _fallback_ar = shots[0].aspect_ratio if shots else "9:16"
     _verified_quality = _safe_verified_quality(opts.get("quality"), _fallback_ar)
     import re as _re_shield
-    _CLOSEUP_SHIELD_RE = _re_shield.compile(
-        r"手掌已稳稳托住|左手掌心[^。；;\n]{0,12}托|双手细节|双手侧托|近景展示|特写展示|"
-        r"展示[^。；;\n]{0,10}(?:结构|外观|细节|厚度|侧壁|安装位)|"
-        r"掀开盒盖|打开(?:包装)?盒|纸(?:方)?盒|牛皮纸盒|开箱|取出[^。；;\n]{0,16}(?:产品|十字架|灯)|"
-        r"贴装固定|贴墙效果|壁挂安装|贴装于"
+    # Whitelist-based competitor shield: only allow reference video <Video 1> on shots depicting
+    # lit projection/shadow reveals, wide ambient scenes, or physical squeezing/crushing actions;
+    # ANY unlit hardware-handling / mounting / unboxing / close-up shot (regardless of verb like 贴靠/挂上/拿起)
+    # automatically uses pure product photos so competitor hardware never overwrites our product appearance.
+    _ALLOW_REF_VIDEO_RE = _re_shield.compile(
+        r"点亮|亮起|发光|投影|投射|剪影|光晕|绽放|开启试光|推开|门缝|远景|按压|捏碎|压碎|脆裂|挤压|揉捏"
     )
-    _PROJECTION_REVEAL_RE = _re_shield.compile(r"点亮|亮起|投影出|投射出|耶稣剪影|暖金(?:色)?光晕|绽放|开启试光")
 
     def _shield_competitor_closeup(vp: str | None) -> bool:
         t = str(vp or "")
-        return bool(_CLOSEUP_SHIELD_RE.search(t)) and not bool(_PROJECTION_REVEAL_RE.search(t))
+        return not bool(_ALLOW_REF_VIDEO_RE.search(t))
 
     start_payload = PipelineStart(
         dialogue_audio_policy="skip" if audio_mode == "mute" else "auto",
