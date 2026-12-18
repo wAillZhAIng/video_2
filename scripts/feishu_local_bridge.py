@@ -118,11 +118,19 @@ def build_tool_env() -> dict[str, str]:
     return env
 
 
+def _find_tool(name: str) -> str | None:
+    env = build_tool_env()
+    return shutil.which(name, path=env.get("PATH", ""))
+
+
 def find_rea_video_exe() -> str | None:
     for cand in (
         VENV_SCRIPTS / "rea-video.exe",
+        VENV_SCRIPTS / "rea-video",
+        SYNC_DIR_DEFAULT / ".venv" / "bin" / "rea-video",
         Path(r"E:\feishu_sync\.venv\Scripts\rea-video.exe"),
         Path(sys.executable).parent / "rea-video.exe",
+        Path(sys.executable).parent / "rea-video",
     ):
         try:
             if cand.is_file():
@@ -461,11 +469,139 @@ def feishu_update_record(api_base: str, token: str, app_token: str, table_id: st
             raise RuntimeError(f"Feishu update record {record_id} failed: {data}")
 
 
+def _fmt_tc(seconds: float) -> str:
+    s = max(0.0, float(seconds))
+    mins = int(s // 60)
+    rem = s - mins * 60
+    return f"{mins:02d}:{rem:04.1f}"
+
+
+def _builtin_ffmpeg_decompose(video_path: Path, out_dir: Path) -> Path:
+    """Cross-platform built-in FFmpeg scene-cut decomposer when rea-video binary is absent."""
+    ffmpeg_exe = _find_tool("ffmpeg")
+    ffprobe_exe = _find_tool("ffprobe")
+    if not ffmpeg_exe or not ffprobe_exe:
+        raise RuntimeError("未找到 rea-video 且本机缺少 ffmpeg/ffprobe，请安装 ffmpeg（macOS: brew install ffmpeg）")
+
+    env = build_tool_env()
+    probe_proc = subprocess.run(
+        [ffprobe_exe, "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", str(video_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    if probe_proc.returncode != 0:
+        raise RuntimeError(f"ffprobe 读取参考视频失败 ({video_path.name}): {probe_proc.stderr[-400:]}")
+    probe_data = json.loads(probe_proc.stdout or "{}")
+    vstream = next((s for s in probe_data.get("streams", []) if s.get("codec_type") == "video"), {})
+    duration = float((probe_data.get("format") or {}).get("duration") or vstream.get("duration") or 0.0)
+    if duration <= 0.0:
+        duration = 12.0
+    width = int(vstream.get("width") or 0)
+    height = int(vstream.get("height") or 0)
+    fps = str(vstream.get("r_frame_rate") or "unknown")
+
+    scene_proc = subprocess.run(
+        [ffmpeg_exe, "-hide_banner", "-i", str(video_path), "-vf", "select='gt(scene,0.28)',showinfo", "-f", "null", "-"],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+    )
+    cuts: list[float] = []
+    for match in re.finditer(r"pts_time:(\d+(?:\.\d+)?)", scene_proc.stderr or ""):
+        t = float(match.group(1))
+        if 0.8 <= t <= duration - 0.8 and (not cuts or t - cuts[-1] >= 0.8):
+            cuts.append(round(t, 3))
+
+    if not cuts and duration > 4.0:
+        step = max(3.0, duration / max(2, min(6, int(round(duration / 3.5)))))
+        t = step
+        while t < duration - 0.8:
+            cuts.append(round(t, 3))
+            t += step
+
+    bounds = [0.0] + cuts + [round(duration, 3)]
+    shots_dir = out_dir / "shots"
+    shots_dir.mkdir(parents=True, exist_ok=True)
+    shots: list[dict[str, Any]] = []
+    for idx in range(len(bounds) - 1):
+        start_t = bounds[idx]
+        end_t = bounds[idx + 1]
+        mid_t = round((start_t + end_t) / 2.0, 3)
+        shot_name = f"shot_{idx + 1:03d}.jpg"
+        shot_path = shots_dir / shot_name
+        subprocess.run(
+            [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{mid_t:.3f}", "-i", str(video_path), "-frames:v", "1", "-q:v", "2", str(shot_path)],
+            env=env,
+            capture_output=True,
+            timeout=60,
+        )
+        shots.append({
+            "shot_index": idx + 1,
+            "start": start_t,
+            "end": end_t,
+            "duration": round(end_t - start_t, 3),
+            "timecode": f"{_fmt_tc(start_t)}-{_fmt_tc(end_t)}",
+            "keyframe": f"shots/{shot_name}" if shot_path.is_file() else "",
+        })
+
+    cols = 3
+    rows = max(1, math.ceil(len(shots) / cols))
+    storyboard_path = out_dir / "storyboard.jpg"
+    if any((shots_dir / f"shot_{s['shot_index']:03d}.jpg").is_file() for s in shots):
+        subprocess.run(
+            [
+                ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(shots_dir / "shot_%03d.jpg"),
+                "-vf", f"scale=360:-2,tile={cols}x{rows}",
+                "-frames:v", "1", "-q:v", "2", str(storyboard_path),
+            ],
+            env=env,
+            capture_output=True,
+            timeout=60,
+        )
+
+    md_lines = [
+        f"# Video Breakdown: {video_path.name}",
+        "",
+        f"- Duration: `{duration:.2f}s`",
+        f"- Resolution: `{width}x{height}` | FPS: `{fps}`",
+        f"- Shots: `{len(shots)}`",
+        f"- Decomposer: `builtin-ffmpeg`",
+        "",
+        "| Shot | Timecode | Duration | Keyframe |",
+        "| --- | --- | --- | --- |",
+    ]
+    for s in shots:
+        md_lines.append(f"| {s['shot_index']} | `{s['timecode']}` | {s['duration']:.2f}s | `{s['keyframe']}` |")
+    (out_dir / "VIDEO.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+
+    breakdown = {
+        "video": video_path.name,
+        "duration": round(duration, 3),
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "decomposer": "builtin-ffmpeg",
+        "shots": shots,
+    }
+    (out_dir / "breakdown.json").write_text(json.dumps(breakdown, ensure_ascii=False, indent=2), encoding="utf-8")
+    log(f"Built-in FFmpeg decompose finished: {video_path.name} -> {len(shots)} shots")
+    return out_dir
+
+
 def run_rea_video_decompose(video_path: Path, out_dir: Path) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     rea_exe = find_rea_video_exe()
     if not rea_exe:
-        raise RuntimeError("本机未找到 rea-video 可执行文件，请检查 E:\\feishu_sync\\.venv")
+        log(f"rea-video not found; using built-in FFmpeg decomposer for {video_path.name}")
+        return _builtin_ffmpeg_decompose(video_path, out_dir)
     env = build_tool_env()
     cmd = [rea_exe, "decompose", str(video_path), "-o", str(out_dir)]
     log(f"Running rea-video decompose: {' '.join(cmd)}")
@@ -2481,8 +2617,8 @@ def send_heartbeat() -> None:
         "sync_dir": str(SYNC_DIR_DEFAULT),
         "archive_dir": str(ARCHIVE_DIR_DEFAULT),
         "available_engines": engines,
-        "rea_video_ready": bool(find_rea_video_exe()),
-        "meta": {"codex_exe": find_codex_exe() or "", "rea_video_exe": find_rea_video_exe() or ""},
+        "rea_video_ready": bool(find_rea_video_exe() or (_find_tool("ffmpeg") and _find_tool("ffprobe"))),
+        "meta": {"codex_exe": find_codex_exe() or "", "rea_video_exe": find_rea_video_exe() or (_find_tool("ffmpeg") or "")},
     }
     httpx.post(f"{VIDEO2_API_URL}/api/feishu/bridge/heartbeat", json=payload, timeout=5.0)
 
