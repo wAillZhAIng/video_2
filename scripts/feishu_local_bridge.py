@@ -35,10 +35,39 @@ from typing import Any
 
 import httpx
 
+def _default_sync_dir() -> Path:
+    if os.getenv("FEISHU_LOCAL_SYNC_DIR"):
+        return Path(os.getenv("FEISHU_LOCAL_SYNC_DIR", ""))
+    if sys.platform == "win32" and Path("E:\\").exists():
+        return Path(r"E:\feishu_sync")
+    return Path.home() / "Downloads" / "feishu_sync"
+
+
+def _default_archive_dir() -> Path:
+    if os.getenv("FEISHU_LOCAL_ARCHIVE_DIR"):
+        return Path(os.getenv("FEISHU_LOCAL_ARCHIVE_DIR", ""))
+    if sys.platform == "win32" and Path("E:\\").exists():
+        return Path(r"E:\vast视频")
+    return Path.home() / "Downloads" / "vast"
+
+
+def _default_video2_api_url() -> str:
+    env_url = os.getenv("VIDEO2_API_URL", "").strip()
+    if env_url:
+        return env_url.rstrip("/")
+    for candidate in ("http://127.0.0.1:8080", "http://127.0.0.1:18767"):
+        try:
+            if httpx.get(f"{candidate}/api/health", timeout=1.5, trust_env=False).status_code == 200:
+                return candidate
+        except Exception:
+            pass
+    return "http://127.0.0.1:8080" if sys.platform != "win32" else "http://127.0.0.1:18767"
+
+
 # --- Configuration ---
-SYNC_DIR_DEFAULT = Path(os.getenv("FEISHU_LOCAL_SYNC_DIR", r"E:\feishu_sync"))
-ARCHIVE_DIR_DEFAULT = Path(os.getenv("FEISHU_LOCAL_ARCHIVE_DIR", r"E:\vast视频"))
-VIDEO2_API_URL = os.getenv("VIDEO2_API_URL", "http://127.0.0.1:18767").rstrip("/")
+SYNC_DIR_DEFAULT = _default_sync_dir()
+ARCHIVE_DIR_DEFAULT = _default_archive_dir()
+VIDEO2_API_URL = _default_video2_api_url()
 SSH_HOST = os.getenv("VAST_SSH_HOST", "root@220.135.0.171")
 SSH_PORT = os.getenv("VAST_SSH_PORT", "59748")
 SSH_LOCAL_PORT = int(os.getenv("VAST_LOCAL_PORT", "18767"))
@@ -55,10 +84,15 @@ VLM_QA_TIMEOUT_SECONDS = 45.0
 CODEX_CANDIDATES = [
     os.getenv("CODEX_BIN", ""),
     shutil.which("codex") or "",
+    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+    "/opt/homebrew/bin/codex",
+    "/usr/local/bin/codex",
     r"C:\Users\MSI\.codex\.sandbox-bin\codex.exe",
     r"C:\Users\MSI\.codex\plugins\.plugin-appserver\codex.exe",
 ]
 FFMPEG_DIRS = [
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
     r"D:\codex项目\guoshen_desktop\assets\bin",
     r"D:\Cache\Temp\jellyfish-rea-bin",
     r"E:\ComfyUI",
@@ -297,11 +331,15 @@ class SSHTunnel:
 
     def ensure(self) -> bool:
         try:
-            r = httpx.get(f"{VIDEO2_API_URL}/api/health", timeout=3.0)
+            r = httpx.get(f"{VIDEO2_API_URL}/api/health", timeout=3.0, trust_env=False)
             if r.status_code == 200:
                 return True
         except Exception:
             pass
+        if os.getenv("FEISHU_BRIDGE_NO_SSH", "").lower() in {"1", "true", "yes"}:
+            return False
+        if VIDEO2_API_URL.endswith(":8080") and not TUNNEL_TARGET_FILE.is_file():
+            return False
         if self.proc and self.proc.poll() is None:
             time.sleep(1.0)
             return False

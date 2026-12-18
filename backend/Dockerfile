@@ -37,7 +37,8 @@ COPY backend/requirements-docker.lock ./requirements-docker.lock
 ARG PYPI_INDEX_URL=https://pypi.org/simple
 RUN --mount=type=cache,target=/root/.cache/pip \
     python -c "import os,sys; from urllib.parse import urlsplit; u=urlsplit(os.environ['PYPI_INDEX_URL']); valid=u.scheme=='https' and bool(u.hostname) and not(u.username or u.password or u.query or u.fragment); sys.exit(0 if valid else 'PYPI_INDEX_URL must be an HTTPS package index without credentials')" \
-    && python -m pip install --index-url "$PYPI_INDEX_URL" --timeout 60 --retries 5 --require-hashes --only-binary=:all: --requirement requirements-docker.lock
+    && python -m pip install --index-url "$PYPI_INDEX_URL" --timeout 60 --retries 5 --require-hashes --only-binary=:all: --requirement requirements-docker.lock \
+    && python -m pip install --index-url "$PYPI_INDEX_URL" --timeout 60 --retries 5 --only-binary=:all: "opencv-python-headless>=4.10" numpy
 
 COPY backend/app ./app
 COPY backend/migrations ./migrations

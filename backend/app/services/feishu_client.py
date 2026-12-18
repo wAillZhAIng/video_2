@@ -35,11 +35,16 @@ def parse_feishu_bitable_url(url: str) -> dict[str, str]:
         if marker in path_parts:
             idx = path_parts.index(marker)
             if idx + 1 < len(path_parts):
-                app_token = path_parts[idx + 1]
+                m_app = re.match(r"([A-Za-z0-9]+)", path_parts[idx + 1])
+                app_token = m_app.group(1) if m_app else path_parts[idx + 1]
                 break
     query = parse_qs(parsed.query)
-    table_id = (query.get("table") or [""])[0].strip()
-    view_id = (query.get("view") or [""])[0].strip()
+    raw_table = (query.get("table") or [""])[0].strip()
+    raw_view = (query.get("view") or [""])[0].strip()
+    m_tbl = re.search(r"(tbl[A-Za-z0-9]+)", raw_table)
+    m_vew = re.search(r"(vew[A-Za-z0-9]+)", raw_view)
+    table_id = m_tbl.group(1) if m_tbl else raw_table.split("=", 1)[0]
+    view_id = m_vew.group(1) if m_vew else raw_view.split("=", 1)[0]
     return {"app_token": app_token, "table_id": table_id, "view_id": view_id}
 
 
