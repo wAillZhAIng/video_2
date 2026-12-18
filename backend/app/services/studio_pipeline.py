@@ -89,7 +89,7 @@ def _explicit_route(route):
 
 def _native_video_route(route, fallback):
     selected = ((route or {}).get('selected') or {}).get('service_snapshot') or fallback or {}
-    if selected.get('provider') == 'video_api' and selected.get('settings', {}).get('video_contract') == 'lk888-h3-v2':
+    if selected.get('provider') == 'video_api' and selected.get('settings', {}).get('video_contract') in {'lk888-h3-v2', 'seedance-relay-v1'}:
         return True
     return selected.get('provider') == 'comfyui' and (
         str(selected.get('model_id', '')).startswith('minimax_h3')
@@ -444,7 +444,7 @@ def _service(session, run, kind, slot=None, shot_id=None):
         raise AppError(409, 'studio_service_changed', '服务配置已变化，请核对后明确重试异常以使用新设置')
     if snapshot['is_cloud'] and not run.snapshot_json['options']['allow_cloud_costs']:
         raise AppError(409, 'studio_cloud_cost_confirmation', '本轮未授权云端费用；请确认本轮范围后开启云端制作')
-    if kind == 'video' and snapshot['provider'] == 'video_api' and snapshot['settings'].get('video_contract') not in {'video-jobs-v1','wan26-i2v','lk888-h3-v2'}:
+    if kind == 'video' and snapshot['provider'] == 'video_api' and snapshot['settings'].get('video_contract') not in {'video-jobs-v1','wan26-i2v','lk888-h3-v2','seedance-relay-v1'}:
         raise AppError(409, 'video_contract_required', '请选择已实现的视频任务协议；聊天接口不能生成视频')
     return current, snapshot
 
