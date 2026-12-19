@@ -42,9 +42,10 @@ class GenerateBatchRequest(BaseModel):
     quality: dict[str, Any] | None = None
     width: int = Field(default=576, ge=256, le=3840)
     height: int = Field(default=1024, ge=256, le=3840)
-    audio_mode: Literal["ambient_only", "mute", "auto"] = "ambient_only"
+    audio_mode: Literal["ambient_only", "mute", "auto", "reference_audio"] = "ambient_only"
     reference_video_mode: Literal["action_shot", "none", "combined"] = "action_shot"
     auto_tier_routing: bool = True
+    color_grade_to_reference: bool = False
 
 
 @router.get("/status")
@@ -88,6 +89,7 @@ def trigger_generate(payload: GenerateBatchRequest, request: Request, session: S
         audio_mode=payload.audio_mode,
         reference_video_mode=payload.reference_video_mode,
         auto_tier_routing=payload.auto_tier_routing,
+        color_grade_to_reference=payload.color_grade_to_reference,
     )
     # Explicitly enqueueing new tasks lifts the global worker gate without resuming previously paused batches.
     release_global_pause_gate_only(request.app.state.settings, reason="feishu_batch_enqueued")

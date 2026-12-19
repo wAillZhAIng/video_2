@@ -764,6 +764,7 @@ def start_generation_batch(
     audio_mode: str = "ambient_only",
     reference_video_mode: str = "action_shot",
     auto_tier_routing: bool = True,
+    color_grade_to_reference: bool = False,
 ) -> dict[str, Any]:
     archive_dir = r"E:\vast视频"
     try:
@@ -828,9 +829,10 @@ def start_generation_batch(
             "quality": q_opts,
             "width": width,
             "height": height,
-            "audio_mode": audio_mode if audio_mode in {"ambient_only", "mute", "auto"} else "ambient_only",
+            "audio_mode": audio_mode if audio_mode in {"ambient_only", "mute", "auto", "reference_audio"} else "ambient_only",
             "reference_video_mode": reference_video_mode if reference_video_mode in {"action_shot", "none", "combined"} else "action_shot",
             "auto_tier_routing": bool(auto_tier_routing),
+            "color_grade_to_reference": bool(color_grade_to_reference),
         },
         download_report_json={},
     )
@@ -965,8 +967,15 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
 
     scoped_qihao75 = is_scoped_qihao75_record(rec)
     opts = dict(batch.options_json or {})
-    audio_mode = "mute" if scoped_qihao75 else str(opts.get("audio_mode") or "ambient_only")
-    if audio_mode not in {"ambient_only", "mute", "auto"}:
+    raw_audio_mode = str(opts.get("audio_mode") or "ambient_only")
+    use_reference_audio = (not scoped_qihao75) and raw_audio_mode == "reference_audio" and bool(rec.reference_video_id)
+    if scoped_qihao75 or use_reference_audio:
+        audio_mode = "mute"
+    elif raw_audio_mode == "reference_audio":
+        audio_mode = "ambient_only"
+    elif raw_audio_mode in {"ambient_only", "mute", "auto"}:
+        audio_mode = raw_audio_mode
+    else:
         audio_mode = "ambient_only"
     _raw_mode = str(opts.get("reference_video_mode") or "")
     ref_video_mode = _raw_mode if _raw_mode in {"none", "combined"} else "action_shot"
@@ -998,34 +1007,29 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
         raise AppError(422, "feishu_script_no_shots", f"{item.script_column} 无法解析出分镜，请检查脚本格式")
 
     parsed, cleaning_audit = apply_effective_render_rules(normalized, audio_mode=audio_mode)
+    if use_reference_audio:
+        parsed["reference_full_audio"] = {
+            "enabled": True,
+            "reference_video_id": rec.reference_video_id,
+            "sync_record_id": rec.id,
+        }
     # An explicit per-shot action plan takes precedence over a stale batch default.
     # Full replication without action tags still follows the reference timeline.
     flags = parsed.get("shot_action_reference_flags") or []
     if ref_video_mode == "combined" and any(v is not None for v in flags) and not scoped_qihao75:
         ref_video_mode = "action_shot"
-    if scoped_qihao75:
-        parsed["qihao75_full_audio"] = {
-            "enabled": True,
-            "sync_record_id": rec.id,
-            "feishu_record_id": rec.feishu_record_id,
-            "feishu_table_id": rec.feishu_table_id,
-            "product_name": rec.product_name,
-            "reference_video_id": rec.reference_video_id,
-        }
+    if (scoped_qihao75 or (bool(opts.get("color_grade_to_reference")) and ref_video_mode != "none")) and rec.reference_video_id:
         from app.core.paths import safe_media_path as _safe_media_path
-        from app.services.qihao_color_grade import (
-            analyze_reference_color_profile,
-            sanitize_qihao_transition_spoilers,
-        )
+        from app.services.qihao_color_grade import analyze_reference_color_profile
+
         ref_color_profile: dict[str, Any] = {}
-        if rec.reference_video_id:
-            rv_grade = session.get(m.ReferenceVideo, rec.reference_video_id)
-            if rv_grade and rv_grade.relative_path:
-                try:
-                    rv_grade_abs = _safe_media_path(settings.media_root, rv_grade.relative_path, must_exist=True)
-                    ref_color_profile = analyze_reference_color_profile(rv_grade_abs)
-                except Exception as exc:
-                    logger.warning("Reference color profile analysis skipped for %s: %s", rec.id, exc)
+        rv_grade = session.get(m.ReferenceVideo, rec.reference_video_id)
+        if rv_grade and rv_grade.relative_path:
+            try:
+                rv_grade_abs = _safe_media_path(settings.media_root, rv_grade.relative_path, must_exist=True)
+                ref_color_profile = analyze_reference_color_profile(rv_grade_abs)
+            except Exception as exc:
+                logger.warning("Reference color profile analysis skipped for %s: %s", rec.id, exc)
         parsed["qihao75_visual_grade"] = {
             "enabled": True,
             "sync_record_id": rec.id,
@@ -1035,6 +1039,16 @@ def _prepare_and_start_queue_item(session: Session, settings, batch: FeishuGener
             "reference_video_id": rec.reference_video_id,
             "profile": ref_color_profile,
         }
+    if scoped_qihao75:
+        parsed["qihao75_full_audio"] = {
+            "enabled": True,
+            "sync_record_id": rec.id,
+            "feishu_record_id": rec.feishu_record_id,
+            "feishu_table_id": rec.feishu_table_id,
+            "product_name": rec.product_name,
+            "reference_video_id": rec.reference_video_id,
+        }
+        from app.services.qihao_color_grade import sanitize_qihao_transition_spoilers
         from app.services.resilience import refilter_embedded_global_context
         for idx_clean, s_dict in enumerate(parsed.get("shots") or [], start=1):
             s_order = int(s_dict.get("order") or idx_clean)
@@ -1795,7 +1809,8 @@ def _start_repair_item(session: Session, settings, rep: FeishuRepairItem) -> Non
         .limit(1)
     )
     scoped_qihao75_rep = bool(((latest_script.parsed_json if latest_script else None) or {}).get("qihao75_full_audio", {}).get("enabled"))
-    audio_mode = "mute" if scoped_qihao75_rep else str(opts.get("audio_mode") or "ambient_only")
+    has_ref_audio_rep = bool(((latest_script.parsed_json if latest_script else None) or {}).get("reference_full_audio", {}).get("enabled"))
+    audio_mode = "mute" if (scoped_qihao75_rep or has_ref_audio_rep) else str(opts.get("audio_mode") or "ambient_only")
     shot_ids = list(rep.shot_ids_json or [])
     if not shot_ids:
         shot_ids = [

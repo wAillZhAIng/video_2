@@ -239,7 +239,7 @@ def _match_shot_header(line: str, *, fallback_order: int = 1) -> _HeaderSpec | N
         order = int(m_paren.group(1))
         duration = _compute_duration(m_paren.group(2), m_paren.group(3), m_paren.group(4))
         has_colon = bool(m_paren.group(5))
-        rest = (m_paren.group(6) or "").strip()
+        rest = _TRAILING_TIME_PAREN.sub("", (m_paren.group(6) or "").strip()).strip()
         title = f"镜头 {order}"
         inline_body = ""
         if rest:
@@ -293,7 +293,7 @@ def _match_shot_header(line: str, *, fallback_order: int = 1) -> _HeaderSpec | N
         if a_v is not None and b_v is not None and b_v > a_v:
             order = max(1, int(fallback_order))
             duration = _compute_duration(start_tok, end_tok, None)
-            rest = (m_bracket.group(8) or "").strip()
+            rest = _TRAILING_TIME_PAREN.sub("", (m_bracket.group(8) or "").strip()).strip()
             title = f"镜头 {order}"
             inline_body = ""
             if rest:

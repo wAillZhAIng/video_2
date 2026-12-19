@@ -596,12 +596,121 @@ def _builtin_ffmpeg_decompose(video_path: Path, out_dir: Path) -> Path:
     return out_dir
 
 
+_WHISPER_MODEL: Any = None
+
+
+def _transcribe_reference_audio(video_path: Path, out_dir: Path) -> dict[str, Any]:
+    """Extract reference video speech with faster-whisper (if available) or whisper CLI."""
+    global _WHISPER_MODEL
+    transcript_path = out_dir / "transcript.json"
+    if transcript_path.is_file():
+        try:
+            return json.loads(transcript_path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    ffmpeg_exe = _find_tool("ffmpeg")
+    if not ffmpeg_exe:
+        return {"language": "", "segments": []}
+    env = build_tool_env()
+    wav_path = out_dir / "audio.wav"
+    subprocess.run(
+        [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error", "-i", str(video_path), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav_path)],
+        env=env,
+        capture_output=True,
+        timeout=120,
+    )
+    if not wav_path.is_file() or wav_path.stat().st_size < 1024:
+        return {"language": "", "segments": []}
+
+    segments_out: list[dict[str, Any]] = []
+    language = ""
+    try:
+        import wave
+        import numpy as np  # type: ignore
+        from faster_whisper import WhisperModel  # type: ignore
+
+        with wave.open(str(wav_path), "rb") as wf:
+            pcm = wf.readframes(wf.getnframes())
+        audio_np = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        if _WHISPER_MODEL is None:
+            _WHISPER_MODEL = WhisperModel("base", device="cpu", compute_type="int8")
+        segs, info = _WHISPER_MODEL.transcribe(audio_np, vad_filter=True)
+        language = str(getattr(info, "language", "") or "")
+        for seg in segs:
+            txt = (getattr(seg, "text", "") or "").strip()
+            if txt:
+                st = round(float(seg.start), 2)
+                ed = round(float(seg.end), 2)
+                segments_out.append({
+                    "start": st,
+                    "end": ed,
+                    "timecode": f"{_fmt_tc(st)}-{_fmt_tc(ed)}",
+                    "text": txt,
+                })
+    except ImportError:
+        whisper_exe = _find_tool("whisper")
+        if whisper_exe:
+            subprocess.run(
+                [whisper_exe, str(wav_path), "--model", "base", "--output_format", "json", "--output_dir", str(out_dir)],
+                env=env,
+                capture_output=True,
+                timeout=300,
+            )
+            w_json = out_dir / "audio.json"
+            if w_json.is_file():
+                try:
+                    w_data = json.loads(w_json.read_text(encoding="utf-8"))
+                    language = str(w_data.get("language") or "")
+                    for seg in w_data.get("segments") or []:
+                        txt = str(seg.get("text") or "").strip()
+                        if txt:
+                            st = round(float(seg.get("start") or 0.0), 2)
+                            ed = round(float(seg.get("end") or 0.0), 2)
+                            segments_out.append({
+                                "start": st,
+                                "end": ed,
+                                "timecode": f"{_fmt_tc(st)}-{_fmt_tc(ed)}",
+                                "text": txt,
+                            })
+                except Exception:
+                    pass
+    except Exception as exc:
+        log(f"ASR transcription warning for {video_path.name}: {exc}")
+    finally:
+        try:
+            wav_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    result = {"language": language, "segments": segments_out}
+    transcript_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    if segments_out:
+        log(f"ASR extracted {len(segments_out)} narration segment(s) ({language or 'auto'}) for {video_path.name}")
+    return result
+
+
+def _append_asr_to_video_md(video_md_path: Path, transcript: dict[str, Any]) -> None:
+    segments = transcript.get("segments") or []
+    if not segments or not video_md_path.is_file():
+        return
+    existing = video_md_path.read_text(encoding="utf-8")
+    if "## 原片旁白 / 语音识别 (ASR)" in existing:
+        return
+    lines = ["", "## 原片旁白 / 语音识别 (ASR)", f"- Detected Language: `{transcript.get('language') or 'auto'}`", ""]
+    for seg in segments:
+        lines.append(f"- `{seg['timecode']}`: {seg['text']}")
+    video_md_path.write_text(existing.rstrip() + "\n" + "\n".join(lines) + "\n", encoding="utf-8")
+
+
 def run_rea_video_decompose(video_path: Path, out_dir: Path) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     rea_exe = find_rea_video_exe()
     if not rea_exe:
         log(f"rea-video not found; using built-in FFmpeg decomposer for {video_path.name}")
-        return _builtin_ffmpeg_decompose(video_path, out_dir)
+        _builtin_ffmpeg_decompose(video_path, out_dir)
+        transcript = _transcribe_reference_audio(video_path, out_dir)
+        _append_asr_to_video_md(out_dir / "VIDEO.md", transcript)
+        return out_dir
     env = build_tool_env()
     cmd = [rea_exe, "decompose", str(video_path), "-o", str(out_dir)]
     log(f"Running rea-video decompose: {' '.join(cmd)}")
@@ -610,6 +719,8 @@ def run_rea_video_decompose(video_path: Path, out_dir: Path) -> Path:
         err_tail = (proc.stderr or proc.stdout or "")[-600:]
         log(f"rea-video decompose stderr: {err_tail}")
         raise RuntimeError(f"rea-video 预拆解参考视频失败 ({video_path.name}): {err_tail}")
+    transcript = _transcribe_reference_audio(video_path, out_dir)
+    _append_asr_to_video_md(out_dir / "VIDEO.md", transcript)
     return out_dir
 
 
@@ -675,7 +786,8 @@ def build_agent_prompt_replicate(
    - **单镜时长硬红线：每镜必须控制在 2.0～6.5 秒（绝不低于 2.0 秒，绝不超过 8.0 秒）**！MiniMax H3 在 `< 1.5s`（如 `0.5–0.9s`）极短片段下会出现严重仓促跳切与物理穿模；
    - 若用户要求**AI 自主设计分镜**，则参考视频仅作动作与产品效果灵感，可自由重新设计镜头顺序与景别（无需写 `对应原片参考`）；
    - 若用户要求**复刻原片**：合并 `< 1.5s` 极短碎切为 2.0～3.5 秒完整镜，严禁单镜跨多个无关硬切，每镜显式标注 `对应原片参考：00:XX.X-00:YY.Y`；
-   - 3～6.5 秒无硬切的连续动作完整保留在**同一镜内**不要切碎；仅当连续动作 > 7 秒必须拆镜时，相邻子镜标注相同 `连续组：...`（如 `连续组：action_1`）并写清状态延续（如 `产品状态：形变中 -> 已形变`）；禁止把全片切换时间表写进单个镜头正文中。"""
+   - 3～6.5 秒无硬切的连续动作完整保留在**同一镜内**不要切碎；仅当连续动作 > 7 秒必须拆镜时，相邻子镜标注相同 `连续组：...`（如 `连续组：action_1`）并写清状态延续（如 `产品状态：形变中 -> 已形变`）；禁止把全片切换时间表写进单个镜头正文中。
+   - **原片旁白/口播复刻**：若 `VIDEO.md`（或 `transcript.json`）中包含 `原片旁白 / 语音识别 (ASR)` 的人声台词，必须在对应镜头的 `声音方向` 中保留或自然改写该旁白台词（明确写出说话人/旁白内容，例如 `声音方向：男声沉稳旁白“...”叠加真实环境音效`），不要丢失原片旁白；严禁添加任何背景音乐/BGM。"""
     else:
         lead = f"本条记录为**「纯产品图 · AI 自主分镜设计模式」**（无参考视频）。请仔细观察下方全部产品参考图，严格锁定参考图中的产品与道具外观，由你**自主创意设计 {script_count} 份彼此不同的高转化带货分镜脚本**。"
         media_block = (

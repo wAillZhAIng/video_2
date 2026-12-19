@@ -83,6 +83,7 @@ export function FeishuWorkbenchPanel({
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [forceRerun, setForceRerun] = useState(false);
+  const [colorGradeToReference, setColorGradeToReference] = useState(true);
   const [scriptSource, setScriptSource] = useState<'product_images' | 'reference_video'>('reference_video');
   const [engineChoice, setEngineChoice] = useState<'antigravity' | 'codex'>('codex');
   const [engineTouched, setEngineTouched] = useState(false);
@@ -91,7 +92,7 @@ export function FeishuWorkbenchPanel({
   const [previewLoaded, setPreviewLoaded] = useState(false);
   const [aspectRatio, setAspectRatio] = useState<'9:16' | '16:9'>('9:16');
   const [resolution, setResolution] = useState<'4k' | '1080p' | '720p'>('720p');
-  const [audioMode, setAudioMode] = useState<'ambient_only' | 'mute' | 'auto'>('ambient_only');
+  const [audioMode, setAudioMode] = useState<'ambient_only' | 'mute' | 'auto' | 'reference_audio'>('ambient_only');
   const [referenceVideoMode, setReferenceVideoMode] = useState<'action_shot' | 'none' | 'combined'>('action_shot');
 
   const keyOf = (item: Row) => `${item.sync_record_id}::${item.script_index}`;
@@ -201,6 +202,7 @@ export function FeishuWorkbenchPanel({
           ...dims,
           audio_mode: audioMode,
           reference_video_mode: referenceVideoMode,
+          color_grade_to_reference: referenceVideoMode !== 'none' && colorGradeToReference,
         }),
       });
       setNotice(`已创建批量生成队列 ${batch.id}（共 ${batch.total_items} 条视频），全部完成后将自动下载至 ${batch.archive_dir} 并按产品名归档`);
@@ -418,8 +420,9 @@ export function FeishuWorkbenchPanel({
               </select>
             </FormField>
             <FormField label="音频模式">
-              <select value={audioMode} onChange={(e) => setAudioMode(e.target.value as 'ambient_only' | 'mute' | 'auto')} disabled={busy}>
+              <select value={audioMode} onChange={(e) => setAudioMode(e.target.value as 'ambient_only' | 'mute' | 'auto' | 'reference_audio')} disabled={busy}>
                 <option value="ambient_only">纯无音乐 · 仅保留纯净环境音（推荐）</option>
+                <option value="reference_audio">使用参考视频完整原声（保留贯穿全片旁白+轻音乐，关闭分镜杂音）</option>
                 <option value="mute">完全静音 · 去除所有音轨（-an）</option>
                 <option value="auto">按脚本原样</option>
               </select>
@@ -432,6 +435,16 @@ export function FeishuWorkbenchPanel({
               </select>
             </FormField>
           </div>
+
+          <label className="studio-check" style={{ marginBottom: 10 }}>
+            <input
+              type="checkbox"
+              checked={referenceVideoMode !== 'none' && colorGradeToReference}
+              onChange={(e) => setColorGradeToReference(e.target.checked)}
+              disabled={busy || referenceVideoMode === 'none'}
+            />
+            <span>色调对齐参考视频（生成后自动匹配原片色调、亮度与对比度）</span>
+          </label>
 
           <div className="toolbar" style={{ marginBottom: 10 }}>
             <button type="button" className="button button-secondary" disabled={busy} onClick={() => void loadPreview(true)}>

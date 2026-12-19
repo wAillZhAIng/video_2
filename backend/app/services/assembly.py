@@ -19,7 +19,7 @@ from sqlalchemy import select, update
 from app.core.config import PROJECT_ROOT
 from app.core.errors import AppError
 from app.core.paths import safe_media_path
-from app.models import AIService, AssemblyRender, VideoRevision, GenerationJob, CharacterGenerationJob
+from app.models import AIService, AssemblyRender, VideoRevision, GenerationJob, CharacterGenerationJob, ReferenceVideo
 from app.schemas_product import TimelineRequest
 from app.services.ai_services import resolve_service
 from app.services.background_music import append_mix, clip_music_plan, freeze_service, prepare_render
@@ -327,6 +327,45 @@ def command_for(settings, snapshot, destination, music_assets=()):
     return command
 
 
+def _mux_reference_video_audio(assembled_mp4: Path, ref_video_path: Path, *, snapshot_duration: float, tools) -> dict | None:
+    ref_meta = probe(ref_video_path, tools)
+    if not ref_meta.get('has_audio'):
+        return None
+    dur = float(snapshot_duration)
+    fade_in = min(0.25, dur / 4.0)
+    fade_out = min(0.60, dur / 3.0)
+    fade_out_st = max(0.0, dur - fade_out)
+    tmp_out = assembled_mp4.with_suffix('.ref_audio.mp4')
+    try:
+        filter_complex = (
+            f"[1:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"apad,atrim=start=0:duration={dur:.8f},asetpts=PTS-STARTPTS,"
+            f"afade=t=in:st=0:d={fade_in:.6f},afade=t=out:st={fade_out_st:.6f}:d={fade_out:.6f},"
+            f"alimiter=limit=0.96:level=0:latency=1[ref_a]"
+        )
+        cmd = [
+            tools.ffmpeg_path, '-nostdin', '-y', '-v', 'error',
+            '-i', str(assembled_mp4), '-i', str(ref_video_path),
+            '-filter_complex', filter_complex,
+            '-map', '0:v:0', '-map', '[ref_a]',
+            '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000',
+            '-shortest', '-t', f'{dur:.8f}', '-movflags', '+faststart',
+            str(tmp_out),
+        ]
+        subprocess.run(cmd, capture_output=True, timeout=180, check=True, shell=False)
+        if not tmp_out.is_file() or tmp_out.stat().st_size < 1024:
+            raise RuntimeError('Reference audio muxed MP4 output is missing or empty')
+        tmp_out.replace(assembled_mp4)
+        return {
+            'enabled': True,
+            'reference_video_path': ref_video_path.name,
+            'duration': dur,
+            'source_duration': ref_meta.get('duration'),
+        }
+    finally:
+        tmp_out.unlink(missing_ok=True)
+
+
 def run_render(settings, session_factory, identifier, music_assets=(), qihao_audio=None):
     with session_factory() as session:
         claimed = session.execute(update(AssemblyRender).where(AssemblyRender.id==identifier,AssemblyRender.status=='queued').values(status='running'))
@@ -424,13 +463,26 @@ def run_render(settings, session_factory, identifier, music_assets=(), qihao_aud
         if qihao_audio:
             from app.services.qihao_full_audio import mux_qihao75_master_audio
             mux_qihao75_master_audio(dest, qihao_audio, snapshot_duration=snapshot['duration'], ffmpeg_path=tools.ffmpeg_path)
+        ref_audio_receipt = None
+        if not qihao_audio and isinstance(snapshot.get('reference_full_audio'), dict) and snapshot['reference_full_audio'].get('enabled'):
+            ref_vid_id = str(snapshot['reference_full_audio'].get('reference_video_id') or '')
+            ref_path = None
+            if ref_vid_id:
+                with session_factory() as session:
+                    rv = session.get(ReferenceVideo, ref_vid_id)
+                    if rv and rv.relative_path:
+                        cand = safe_media_path(settings.media_root, rv.relative_path)
+                        if cand.is_file():
+                            ref_path = cand
+            if ref_path is not None:
+                ref_audio_receipt = _mux_reference_video_audio(dest, ref_path, snapshot_duration=snapshot['duration'], tools=tools)
         checks = inspect_media(dest, tools)
         if any(check['status'] == 'failed' for check in checks):
             raise RuntimeError('成片完整解码检查失败')
         actual = probe(dest, tools)
         if (actual['width'],actual['height'])!=(snapshot['output']['width'],snapshot['output']['height']) or abs(actual['fps']-snapshot['output']['fps'])>.001:
             raise RuntimeError('实际成片分辨率或帧率与请求输出不符')
-        expect_muted = snapshot['output']['audio_policy']=='mute' and not qihao_audio
+        expect_muted = snapshot['output']['audio_policy']=='mute' and not qihao_audio and not ref_audio_receipt
         if expect_muted and actual['has_audio']:
             raise RuntimeError('请求静音但实际输出包含音轨')
         if not expect_muted and not actual['has_audio']:
@@ -457,6 +509,8 @@ def run_render(settings, session_factory, identifier, music_assets=(), qihao_aud
                 ]}
             if qihao_audio and qihao_audio.get('receipt'):
                 row.metadata_json = {**row.metadata_json, 'qihao75_full_audio': qihao_audio['receipt']}
+            if ref_audio_receipt:
+                row.metadata_json = {**row.metadata_json, 'reference_full_audio': ref_audio_receipt}
             service = session.get(AIService, snapshot['service_snapshot']['service_id'])
             if service and service.revision == snapshot['service_snapshot']['service_revision']:
                 previous_effects = service.capabilities_json.get('transitions',{}).get('effects',[])

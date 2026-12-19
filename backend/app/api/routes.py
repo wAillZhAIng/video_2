@@ -1095,7 +1095,7 @@ async def generate_for_shot(
     else:
         version, references, script_prompt, prompt, negative, screenplay_snapshot = _generation_inputs(
             session, settings, shot, payload, instruction, lab_inputs,
-            allow_no_visual_references=(not settings.h3_demo_mode and provider.name == 'comfyui_h3'))
+            allow_no_visual_references=(not settings.h3_demo_mode and provider.name in {'comfyui_h3', 'cloud_lk888_h3_v2'}))
         duration_seconds = shot.duration_seconds
         aspect_ratio = shot.aspect_ratio
     if revision_reference_assets:
