@@ -63,7 +63,8 @@ def normalize_service_settings(module, provider, base_url, options):
             if not str(options.get(col_k) or '').strip():
                 options[col_k] = col_default
         engine = str(options.get('analysis_engine') or 'codex').strip().lower()
-        options['analysis_engine'] = engine if engine in {'antigravity', 'codex'} else 'codex'
+        options['analysis_engine'] = engine if engine in {'antigravity', 'codex', 'gemini_web'} else 'codex'
+        options['gemini_web_url'] = str(options.get('gemini_web_url') or '').strip()
         try:
             options['script_count'] = max(1, min(20, int(options.get('script_count') or 5)))
         except (TypeError, ValueError):
@@ -92,11 +93,14 @@ def validate_configuration(module, provider, base_url, options):
         allowed = {
             'timeout', 'concurrency', 'app_id', 'bitable_url', 'app_token', 'table_id', 'view_id',
             'col_product_name', 'col_reference_video', 'col_reference_image', 'col_task_name', 'col_script_start',
-            'analysis_engine', 'analysis_prompt', 'replicate_prompt', 'script_count', 'local_sync_dir', 'local_archive_dir',
+            'analysis_engine', 'gemini_web_url', 'analysis_prompt', 'replicate_prompt', 'script_count', 'local_sync_dir', 'local_archive_dir',
         }
         eng = str(options.get('analysis_engine') or 'codex').strip().lower()
-        if eng not in {'antigravity', 'codex'}:
-            raise AppError(422, 'feishu_invalid_engine', '视频分析执行引擎仅支持 antigravity 或 codex')
+        if eng not in {'antigravity', 'codex', 'gemini_web'}:
+            raise AppError(422, 'feishu_invalid_engine', '视频分析执行引擎仅支持 antigravity、codex 或 gemini_web')
+        g_url = str(options.get('gemini_web_url') or '').strip()
+        if g_url and not g_url.startswith(('https://gemini.google.com/', 'http://gemini.google.com/')):
+            raise AppError(422, 'feishu_invalid_gemini_url', 'Gemini 网页对话链接须以 https://gemini.google.com/ 开头')
         sc = options.get('script_count', 5)
         if not isinstance(sc, int) or not 1 <= sc <= 20:
             raise AppError(422, 'feishu_invalid_script_count', '脚本数量须为 1 至 20 的整数')

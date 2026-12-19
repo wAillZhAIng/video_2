@@ -15,7 +15,8 @@ export type FeishuStatusPayload = {
     app_token?: string;
     table_id?: string;
     view_id?: string;
-    analysis_engine?: 'antigravity' | 'codex';
+    analysis_engine?: 'antigravity' | 'codex' | 'gemini_web';
+    gemini_web_url?: string;
     script_count?: number;
     analysis_prompt?: string;
     replicate_prompt?: string;
@@ -85,7 +86,7 @@ export function FeishuWorkbenchPanel({
   const [forceRerun, setForceRerun] = useState(false);
   const [colorGradeToReference, setColorGradeToReference] = useState(true);
   const [scriptSource, setScriptSource] = useState<'product_images' | 'reference_video'>('reference_video');
-  const [engineChoice, setEngineChoice] = useState<'antigravity' | 'codex'>('codex');
+  const [engineChoice, setEngineChoice] = useState<'antigravity' | 'codex' | 'gemini_web'>('codex');
   const [engineTouched, setEngineTouched] = useState(false);
   const [previewItems, setPreviewItems] = useState<Row[]>([]);
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
@@ -305,13 +306,23 @@ export function FeishuWorkbenchPanel({
                 value={engineChoice}
                 disabled={busy || syncActive}
                 onChange={(e) => {
-                  setEngineChoice(e.target.value as 'antigravity' | 'codex');
+                  setEngineChoice(e.target.value as 'antigravity' | 'codex' | 'gemini_web');
                   setEngineTouched(true);
                 }}
               >
                 <option value="antigravity">Antigravity</option>
                 <option value="codex">Codex</option>
+                <option value="gemini_web">Gemini 网页版（固定对话链接）</option>
               </select>
+              {engineChoice === 'gemini_web' ? (
+                <p className="form-hint">
+                  {svcCfg.gemini_web_url ? (
+                    <>固定对话链接：<code>{svcCfg.gemini_web_url}</code>（将在该对话内自动上传视频/图片并分析生成脚本）</>
+                  ) : (
+                    <>尚未配置 Gemini 网页对话链接，请先点击下方「修改飞书与提示词配置」填写。</>
+                  )}
+                </p>
+              ) : null}
             </FormField>
             <FormField label="脚本来源">
               <select value={scriptSource} disabled={busy || syncActive} onChange={(e) => setScriptSource(e.target.value as 'product_images' | 'reference_video')}>

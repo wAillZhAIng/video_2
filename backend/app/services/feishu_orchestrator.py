@@ -59,7 +59,7 @@ def normalized_feishu_config(service: m.AIService) -> dict[str, Any]:
     table_id = str(opts.get("table_id") or parsed["table_id"]).strip()
     view_id = str(opts.get("view_id") or parsed["view_id"]).strip()
     engine = str(opts.get("analysis_engine") or "codex").strip().lower()
-    if engine not in {"antigravity", "codex"}:
+    if engine not in {"antigravity", "codex", "gemini_web"}:
         engine = "codex"
     try:
         script_count = max(1, min(20, int(opts.get("script_count") or 5)))
@@ -80,6 +80,7 @@ def normalized_feishu_config(service: m.AIService) -> dict[str, Any]:
         "col_task_name": str(opts.get("col_task_name") or DEFAULT_COLUMN_MAPPING["col_task_name"]).strip(),
         "col_script_start": str(opts.get("col_script_start") or DEFAULT_COLUMN_MAPPING["col_script_start"]).strip(),
         "analysis_engine": engine,
+        "gemini_web_url": str(opts.get("gemini_web_url") or "").strip(),
         "analysis_prompt": str(opts.get("analysis_prompt") or "").strip(),
         "replicate_prompt": str(opts.get("replicate_prompt") or "").strip(),
         "script_count": script_count,
@@ -251,6 +252,7 @@ def get_overview_status(session: Session) -> dict[str, Any]:
             "table_id": cfg["table_id"],
             "view_id": cfg["view_id"],
             "analysis_engine": cfg["analysis_engine"],
+            "gemini_web_url": cfg["gemini_web_url"],
             "script_count": cfg["script_count"],
             "analysis_prompt": cfg["analysis_prompt"],
             "replicate_prompt": cfg["replicate_prompt"],
@@ -296,8 +298,10 @@ def create_sync_job(
     if active:
         return sync_job_dto(active)
     engine = (engine_override or cfg["analysis_engine"] or "codex").strip().lower()
-    if engine not in {"antigravity", "codex"}:
+    if engine not in {"antigravity", "codex", "gemini_web"}:
         engine = cfg["analysis_engine"]
+    if engine == "gemini_web" and not str(cfg.get("gemini_web_url") or "").strip():
+        raise AppError(422, "gemini_web_url_required", "请先在「系统设置 → 飞书多维表格同步」中填写 Gemini 网页对话链接")
     source = script_source if script_source in {"product_images", "reference_video"} else "product_images"
     # The bridge reads `analysis_prompt`; pick the prompt that matches the chosen script source.
     prompt = cfg.get("replicate_prompt", "") if source == "reference_video" else cfg["analysis_prompt"]

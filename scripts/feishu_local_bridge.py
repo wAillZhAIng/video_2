@@ -238,6 +238,14 @@ def check_antigravity_reachable() -> bool:
     return bool(addr and csrf)
 
 
+def check_gemini_web_ready() -> bool:
+    try:
+        import playwright.sync_api  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
 def safe_name(value: str, fallback: str = "item") -> str:
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", (value or "").strip()).strip(". ")
     return cleaned[:100] or fallback
@@ -1602,6 +1610,273 @@ def run_antigravity_batch_engine(
     return last_conv_id
 
 
+def build_gemini_web_prompt(
+    *,
+    has_video: bool,
+    image_count: int,
+    product_name: str,
+    task_name: str,
+    analysis_prompt: str,
+    script_count: int,
+    script_cols: list[str],
+) -> str:
+    user_req = analysis_prompt.strip() or (
+        "严格保持产品参考图的外观、配色、材质与结构一致性，设计节奏清晰、可直接用于短视频生成的带货分镜脚本。"
+    )
+    media_desc = (
+        f"已上传参考视频（请结合画面镜头、运镜节奏与原片音频/旁白综合拆解）及 {image_count} 张产品参考图。"
+        if has_video
+        else f"已上传 {image_count} 张产品参考图（无参考视频，请按产品图自主设计分镜）。"
+    )
+    return (
+        f"【产品与任务】产品名称：{product_name}；任务名称：{task_name}。{media_desc}\n\n"
+        f"【脚本要求】\n{user_req}\n\n"
+        f"【输出格式（必须严格遵守）】\n"
+        f"1. 生成恰好 {script_count} 份分镜脚本，分别对应列：{', '.join(script_cols)}。\n"
+        f"2. 每份脚本包含简短【全局设定】与清晰的 `镜头1（0-4秒）`、`镜头2（4-8秒）`... 分镜（单镜时长 4-6 秒，不要在镜头标题后重复写第二个时长括号）。\n"
+        f"3. 请直接输出一个严格合法的 ```json ... ``` 代码块（UTF-8，不要加注释），格式如下：\n"
+        f"```json\n"
+        f"{{\n"
+        f"  \"summary\": \"一句话总结分镜与卖点\",\n"
+        f"  \"scripts\": [\n"
+        f"    {{\"index\": 1, \"column\": \"{script_cols[0]}\", \"text\": \"完整分镜脚本1文本...\"}}\n"
+        f"  ]\n"
+        f"}}\n"
+        f"```"
+    )
+
+
+def _gemini_web_upload_files(page: Any, files: list[Path]) -> None:
+    if not files:
+        return
+    file_strs = [str(p) for p in files if p.is_file()]
+    if not file_strs:
+        return
+    # Strategy 1: direct hidden <input type="file">
+    file_input = page.locator('input[type="file"]').first
+    if file_input.count() > 0:
+        try:
+            file_input.set_input_files(file_strs, timeout=15000)
+            return
+        except Exception:
+            pass
+    # Strategy 2: click '+' / Upload button and handle file chooser
+    plus_selectors = [
+        'button[aria-label*="Upload"]',
+        'button[aria-label*="上传"]',
+        'button[aria-label*="Add files"]',
+        'button[aria-label*="添加文件"]',
+        'button[aria-label*="Open upload file menu"]',
+        'uploader button',
+        'button.upload-card-button',
+    ]
+    for sel in plus_selectors:
+        btn = page.locator(sel).first
+        if btn.count() > 0:
+            try:
+                with page.expect_file_chooser(timeout=8000) as fc_info:
+                    btn.click(timeout=5000)
+                    # Some Gemini UI versions open a menu first ("Upload files" / "上传文件")
+                    upload_item = page.locator(
+                        '[role="menuitem"]:has-text("Upload"), [role="menuitem"]:has-text("上传"), button:has-text("Upload files"), button:has-text("上传文件")'
+                    ).first
+                    if upload_item.count() > 0:
+                        upload_item.click(timeout=4000)
+                fc_info.value.set_files(file_strs)
+                return
+            except Exception:
+                continue
+    raise RuntimeError("未能在 Gemini 网页版找到文件上传入口，请确认页面已登录且正常加载")
+
+
+def _gemini_web_latest_response_text(page: Any) -> tuple[int, str]:
+    selectors = ["model-response", "message-content", ".model-response-text", "[data-response-id]"]
+    for sel in selectors:
+        loc = page.locator(sel)
+        cnt = loc.count()
+        if cnt > 0:
+            try:
+                txt = loc.nth(cnt - 1).inner_text(timeout=3000) or ""
+                return cnt, txt.strip()
+            except Exception:
+                return cnt, ""
+    return 0, ""
+
+
+def run_gemini_web_engine(
+    *,
+    job_id: str,
+    gemini_web_url: str,
+    pending_rows: list[dict[str, Any]],
+    analysis_prompt: str,
+    script_count: int,
+    script_cols: list[str],
+    on_row_ready: Any,
+    script_source: str = "reference_video",
+) -> None:
+    url = (gemini_web_url or "").strip()
+    if not url:
+        raise RuntimeError("未配置 Gemini 网页对话链接，请先在「系统设置 → 飞书多维表格同步」中填写")
+    try:
+        from playwright.sync_api import sync_playwright  # type: ignore
+    except ImportError as exc:
+        raise RuntimeError("本机桥接环境未安装 playwright，请运行 pip install playwright") from exc
+
+    cdp_url = os.getenv("GEMINI_WEB_CDP_URL", "").strip()
+    profile_dir = SYNC_DIR_DEFAULT / ".gemini_web_profile"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+
+    with sync_playwright() as pw:
+        browser = None
+        context = None
+        owns_context = False
+        if cdp_url:
+            log(f"Connecting to existing Chrome CDP for Gemini Web: {cdp_url}")
+            browser = pw.chromium.connect_over_cdp(cdp_url)
+            context = browser.contexts[0] if browser.contexts else browser.new_context()
+        else:
+            # Try default 9222 CDP first; if unavailable, launch persistent Chrome profile
+            try:
+                if httpx.get("http://127.0.0.1:9222/json/version", timeout=1.0, trust_env=False).status_code == 200:
+                    browser = pw.chromium.connect_over_cdp("http://127.0.0.1:9222")
+                    context = browser.contexts[0] if browser.contexts else browser.new_context()
+                    log("Connected to existing Chrome CDP on 127.0.0.1:9222 for Gemini Web")
+            except Exception:
+                browser = None
+            if context is None:
+                log(f"Launching persistent Chrome profile for Gemini Web: {profile_dir}")
+                try:
+                    context = pw.chromium.launch_persistent_context(
+                        user_data_dir=str(profile_dir),
+                        channel="chrome",
+                        headless=False,
+                        viewport={"width": 1280, "height": 900},
+                    )
+                except Exception:
+                    context = pw.chromium.launch_persistent_context(
+                        user_data_dir=str(profile_dir),
+                        headless=False,
+                        viewport={"width": 1280, "height": 900},
+                    )
+                owns_context = True
+
+        try:
+            page = next((p for p in context.pages if url.split("?")[0] in (p.url or "")), None)
+            if page is None:
+                page = context.new_page()
+            page.bring_to_front()
+            if url.split("?")[0] not in (page.url or ""):
+                log(f"Navigating to fixed Gemini Web conversation: {url}")
+                page.goto(url, wait_until="domcontentloaded", timeout=60000)
+
+            # Wait for login if redirected to Google Sign-In
+            login_deadline = time.monotonic() + 180.0
+            while "accounts.google.com" in (page.url or ""):
+                post_progress(
+                    job_id,
+                    status="analyzing",
+                    current_stage="请在弹出的 Chrome 窗口中登录 Google 账号以访问 Gemini 网页版…",
+                )
+                if time.monotonic() > login_deadline:
+                    raise RuntimeError("等待 Google 登录超时（180秒），请登录后重试")
+                time.sleep(3.0)
+                if "gemini.google.com" in (page.url or "") and url.split("?")[0] not in (page.url or ""):
+                    page.goto(url, wait_until="domcontentloaded", timeout=60000)
+
+            editor_sel = 'div.ql-editor[contenteditable="true"], rich-textarea [contenteditable="true"], textarea[aria-label*="prompt"], textarea[aria-label*="输入"]'
+            page.wait_for_selector(editor_sel, timeout=60000)
+
+            for idx, row in enumerate(pending_rows, start=1):
+                rid = row["rid"]
+                product_name = row["product_name"]
+                task_name = row["task_name"]
+                video_local: Path | None = row.get("video_local")
+                image_locals: list[Path] = list(row.get("image_locals") or [])
+                out_json_path: Path = row["scripts_out_path"]
+                use_video = bool(script_source == "reference_video" and video_local and video_local.is_file())
+
+                post_progress(
+                    job_id,
+                    status="analyzing",
+                    current_record_id=rid,
+                    current_stage=f"Gemini 网页版固定对话正在分析第 {idx}/{len(pending_rows)} 条「{product_name}」…",
+                    log=f"Gemini Web ({url}) 开始分析 {rid}（{product_name}）",
+                )
+
+                files_to_upload: list[Path] = []
+                if use_video and video_local is not None:
+                    files_to_upload.append(video_local)
+                files_to_upload.extend(image_locals[:6])
+                if files_to_upload:
+                    _gemini_web_upload_files(page, files_to_upload)
+                    # Give Gemini UI time to finish uploading video/images before sending
+                    time.sleep(6.0 if use_video else 2.5)
+
+                prompt = build_gemini_web_prompt(
+                    has_video=use_video,
+                    image_count=len(image_locals[:6]),
+                    product_name=product_name,
+                    task_name=task_name,
+                    analysis_prompt=analysis_prompt,
+                    script_count=script_count,
+                    script_cols=script_cols,
+                )
+
+                prev_count, prev_text = _gemini_web_latest_response_text(page)
+                editor = page.locator(editor_sel).first
+                editor.click(timeout=10000)
+                try:
+                    editor.fill(prompt, timeout=10000)
+                except Exception:
+                    page.keyboard.insert_text(prompt)
+                time.sleep(0.8)
+
+                send_btn = page.locator(
+                    'button[aria-label*="Send"], button[aria-label*="发送"], button.send-button'
+                ).first
+                if send_btn.count() > 0:
+                    send_btn.click(timeout=10000)
+                else:
+                    page.keyboard.press("Enter")
+
+                # Wait for Gemini response to appear and stabilize
+                deadline = time.monotonic() + 300.0
+                last_text = ""
+                stable_since: float | None = None
+                parsed_obj: dict[str, Any] | None = None
+                while time.monotonic() < deadline:
+                    time.sleep(2.0)
+                    cur_count, cur_text = _gemini_web_latest_response_text(page)
+                    stop_visible = page.locator(
+                        'button[aria-label*="Stop"], button[aria-label*="停止"]'
+                    ).count() > 0
+                    if cur_count > prev_count or (cur_text and cur_text != prev_text):
+                        if cur_text != last_text:
+                            last_text = cur_text
+                            stable_since = time.monotonic()
+                        elif (not stop_visible) and stable_since and (time.monotonic() - stable_since >= 4.0):
+                            parsed_obj = _extract_json_dict_from_text(last_text)
+                            if parsed_obj and isinstance(parsed_obj.get("scripts"), list) and len(parsed_obj["scripts"]) >= script_count:
+                                break
+                            if time.monotonic() - stable_since >= 10.0:
+                                break
+
+                if not last_text:
+                    raise RuntimeError(f"Gemini 网页版未返回内容（{rid} / {product_name}）")
+                summary, scripts = parse_scripts_output(out_json_path, last_text, script_cols, raw_obj=parsed_obj)
+                out_json_path.write_text(
+                    json.dumps({"summary": summary, "scripts": scripts}, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                on_row_ready(row, summary, scripts)
+        finally:
+            if owns_context and context is not None:
+                try:
+                    context.close()
+                except Exception:
+                    pass
+
+
 def run_antigravity_engine(prompt: str, work_dir: Path, output_json_path: Path, script_cols: list[str], title: str) -> tuple[str, list[dict[str, Any]]]:
     """Single-record backwards-compatible wrapper."""
     result_box: list[tuple[str, list[dict[str, Any]]]] = []
@@ -1938,7 +2213,7 @@ def process_sync_job(claimed: dict[str, Any]) -> None:
                 except Exception:
                     pass
 
-            if script_source == "reference_video" and video_local is not None:
+            if script_source == "reference_video" and video_local is not None and engine != "gemini_web":
                 post_progress(
                     job_id,
                     status="analyzing",
@@ -1981,6 +2256,17 @@ def process_sync_job(claimed: dict[str, Any]) -> None:
                     script_count=script_count,
                     script_cols=script_cols,
                     on_row_ready=lambda row, summary, scripts: _writeback_row(row, summary, scripts, engine_used="antigravity"),
+                    script_source=script_source,
+                )
+            elif engine == "gemini_web":
+                run_gemini_web_engine(
+                    job_id=job_id,
+                    gemini_web_url=str(cfg.get("gemini_web_url") or "").strip(),
+                    pending_rows=pending_rows,
+                    analysis_prompt=analysis_prompt,
+                    script_count=script_count,
+                    script_cols=script_cols,
+                    on_row_ready=lambda row, summary, scripts: _writeback_row(row, summary, scripts, engine_used="gemini_web"),
                     script_source=script_source,
                 )
             else:
@@ -2724,6 +3010,8 @@ def send_heartbeat() -> None:
         engines.append("antigravity")
     if find_codex_exe():
         engines.append("codex")
+    if check_gemini_web_ready():
+        engines.append("gemini_web")
     payload = {
         "hostname": socket.gethostname(),
         "sync_dir": str(SYNC_DIR_DEFAULT),
