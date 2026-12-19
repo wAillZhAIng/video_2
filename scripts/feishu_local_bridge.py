@@ -1612,6 +1612,7 @@ def run_antigravity_batch_engine(
 
 def build_gemini_web_prompt(
     *,
+    rid: str,
     has_video: bool,
     image_count: int,
     product_name: str,
@@ -1642,7 +1643,8 @@ def build_gemini_web_prompt(
         f"    {{\"index\": 1, \"column\": \"{script_cols[0]}\", \"text\": \"完整分镜脚本1文本...\"}}\n"
         f"  ]\n"
         f"}}\n"
-        f"```"
+        f"```\n"
+        f"【任务编号：{rid}】"
     )
 
 
@@ -1652,55 +1654,81 @@ def _gemini_web_upload_files(page: Any, files: list[Path]) -> None:
     file_strs = [str(p) for p in files if p.is_file()]
     if not file_strs:
         return
-    # Strategy 1: direct hidden <input type="file">
-    file_input = page.locator('input[type="file"]').first
-    if file_input.count() > 0:
-        try:
-            file_input.set_input_files(file_strs, timeout=15000)
-            return
-        except Exception:
-            pass
-    # Strategy 2: click '+' / Upload button and handle file chooser
     plus_selectors = [
+        'button[aria-label*="Open input menu"]',
         'button[aria-label*="Upload"]',
         'button[aria-label*="上传"]',
         'button[aria-label*="Add files"]',
         'button[aria-label*="添加文件"]',
         'button[aria-label*="Open upload file menu"]',
+        'button[aria-label*="打开上传"]',
         'uploader button',
         'button.upload-card-button',
+        'button:has(mat-icon:text-is("add"))',
     ]
-    for sel in plus_selectors:
-        btn = page.locator(sel).first
-        if btn.count() > 0:
+    for _attempt in range(2):
+        # Prefer multi-file input without accept="image/*" restriction so MP4 videos are accepted
+        multi_input = page.locator('input[type="file"][multiple]').first
+        if multi_input.count() > 0:
             try:
-                with page.expect_file_chooser(timeout=8000) as fc_info:
-                    btn.click(timeout=5000)
-                    # Some Gemini UI versions open a menu first ("Upload files" / "上传文件")
-                    upload_item = page.locator(
-                        '[role="menuitem"]:has-text("Upload"), [role="menuitem"]:has-text("上传"), button:has-text("Upload files"), button:has-text("上传文件")'
-                    ).first
-                    if upload_item.count() > 0:
-                        upload_item.click(timeout=4000)
-                fc_info.value.set_files(file_strs)
+                multi_input.set_input_files(file_strs, timeout=15000)
                 return
             except Exception:
-                continue
+                pass
+        any_input = page.locator('input[type="file"]:not([accept="image/*"])').first
+        if any_input.count() > 0:
+            try:
+                any_input.set_input_files(file_strs, timeout=15000)
+                return
+            except Exception:
+                pass
+        for sel in plus_selectors:
+            btn = page.locator(sel).first
+            if btn.count() > 0:
+                try:
+                    with page.expect_file_chooser(timeout=8000) as fc_info:
+                        btn.click(timeout=5000)
+                        time.sleep(0.5)
+                        upload_item = page.locator(
+                            '[role="menuitem"]:has-text("Upload"), [role="menuitem"]:has-text("上传"), button:has-text("Upload files"), button:has-text("上传文件"), [data-test-id*="upload"]'
+                        ).first
+                        if upload_item.count() > 0:
+                            upload_item.click(timeout=4000)
+                    fc_info.value.set_files(file_strs)
+                    return
+                except Exception:
+                    continue
+        time.sleep(2.0)
     raise RuntimeError("未能在 Gemini 网页版找到文件上传入口，请确认页面已登录且正常加载")
 
 
-def _gemini_web_latest_response_text(page: Any) -> tuple[int, str]:
-    selectors = ["model-response", "message-content", ".model-response-text", "[data-response-id]"]
-    for sel in selectors:
+def _gemini_web_latest_response_text(page: Any, marker: str = "") -> tuple[int, str]:
+    copy_cnt = 0
+    try:
+        copy_cnt = page.locator('button[aria-label="Copy response"], button[aria-label="复制回答"]').count()
+    except Exception:
+        pass
+    for sel in ("model-response", "message-content", ".model-response-text", "[data-response-id]"):
         loc = page.locator(sel)
         cnt = loc.count()
         if cnt > 0:
             try:
                 txt = loc.nth(cnt - 1).inner_text(timeout=3000) or ""
-                return cnt, txt.strip()
+                return max(cnt, copy_cnt), txt.strip()
             except Exception:
-                return cnt, ""
-    return 0, ""
+                return max(cnt, copy_cnt), ""
+    # New Gemini Web UI wraps conversation turns in <article>
+    try:
+        art = page.locator("article").last
+        if art.count() > 0:
+            full_txt = art.inner_text(timeout=3000) or ""
+            if marker and marker in full_txt:
+                after = full_txt.rsplit(marker, 1)[-1].strip()
+                return copy_cnt, after
+            return copy_cnt, full_txt.strip()
+    except Exception:
+        pass
+    return copy_cnt, ""
 
 
 def run_gemini_web_engine(
@@ -1745,45 +1773,65 @@ def run_gemini_web_engine(
                 browser = None
             if context is None:
                 log(f"Launching persistent Chrome profile for Gemini Web: {profile_dir}")
+                launch_kwargs: dict[str, Any] = {
+                    "user_data_dir": str(profile_dir),
+                    "headless": False,
+                    "viewport": {"width": 1280, "height": 900},
+                    "args": ["--disable-blink-features=AutomationControlled"],
+                    "ignore_default_args": ["--enable-automation"],
+                }
                 try:
-                    context = pw.chromium.launch_persistent_context(
-                        user_data_dir=str(profile_dir),
-                        channel="chrome",
-                        headless=False,
-                        viewport={"width": 1280, "height": 900},
-                    )
+                    context = pw.chromium.launch_persistent_context(channel="chrome", **launch_kwargs)
                 except Exception:
-                    context = pw.chromium.launch_persistent_context(
-                        user_data_dir=str(profile_dir),
-                        headless=False,
-                        viewport={"width": 1280, "height": 900},
-                    )
+                    context = pw.chromium.launch_persistent_context(**launch_kwargs)
                 owns_context = True
 
         try:
-            page = next((p for p in context.pages if url.split("?")[0] in (p.url or "")), None)
+            target_base = url.split("?")[0].rstrip("/")
+            page = next((p for p in context.pages if target_base in (p.url or "")), None)
             if page is None:
                 page = context.new_page()
             page.bring_to_front()
-            if url.split("?")[0] not in (page.url or ""):
+            if target_base not in (page.url or ""):
                 log(f"Navigating to fixed Gemini Web conversation: {url}")
                 page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                time.sleep(3.0)
 
-            # Wait for login if redirected to Google Sign-In
-            login_deadline = time.monotonic() + 180.0
-            while "accounts.google.com" in (page.url or ""):
+            def _is_logged_out() -> bool:
+                cur = (page.url or "").lower()
+                if "accounts.google.com" in cur:
+                    return True
+                try:
+                    sign_in = page.locator(
+                        'a[href*="accounts.google.com/ServiceLogin"], a:text-is("Sign in"), a:text-is("登录"), button:text-is("Sign in"), button:text-is("登录")'
+                    )
+                    if sign_in.count() > 0 and sign_in.first.is_visible():
+                        return True
+                except Exception:
+                    pass
+                return False
+
+            # Wait up to 300s for user to complete Google Sign-In (Gemini shows a guest page instead of redirecting!)
+            if _is_logged_out():
+                log("Gemini Web is not signed in; waiting up to 300s for user login in Chrome window...")
                 post_progress(
                     job_id,
                     status="analyzing",
-                    current_stage="请在弹出的 Chrome 窗口中登录 Google 账号以访问 Gemini 网页版…",
+                    current_stage="检测到 Gemini 网页版尚未登录，请在弹出的 Chrome 窗口中点击「登录 / Sign in」完成 Google 登录（等待中…）",
+                    log="等待用户在 Chrome 窗口中登录 Google / Gemini 账号",
                 )
-                if time.monotonic() > login_deadline:
-                    raise RuntimeError("等待 Google 登录超时（180秒），请登录后重试")
-                time.sleep(3.0)
-                if "gemini.google.com" in (page.url or "") and url.split("?")[0] not in (page.url or ""):
+                login_deadline = time.monotonic() + 300.0
+                while _is_logged_out():
+                    if time.monotonic() > login_deadline:
+                        raise RuntimeError("等待 Google 登录超时（300秒），请在 Chrome 窗口登录后重试")
+                    time.sleep(2.5)
+                log("Gemini Web login detected! Navigating to fixed conversation URL...")
+                time.sleep(2.0)
+                if target_base not in (page.url or ""):
                     page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                    time.sleep(3.0)
 
-            editor_sel = 'div.ql-editor[contenteditable="true"], rich-textarea [contenteditable="true"], textarea[aria-label*="prompt"], textarea[aria-label*="输入"]'
+            editor_sel = 'div[role="textbox"][contenteditable="true"], div.ql-editor[contenteditable="true"], rich-textarea [contenteditable="true"], textarea[aria-label*="prompt"], textarea[aria-label*="输入"]'
             page.wait_for_selector(editor_sel, timeout=60000)
 
             for idx, row in enumerate(pending_rows, start=1):
@@ -1812,7 +1860,9 @@ def run_gemini_web_engine(
                     # Give Gemini UI time to finish uploading video/images before sending
                     time.sleep(6.0 if use_video else 2.5)
 
+                marker = f"【任务编号：{rid}】"
                 prompt = build_gemini_web_prompt(
+                    rid=rid,
                     has_video=use_video,
                     image_count=len(image_locals[:6]),
                     product_name=product_name,
@@ -1822,7 +1872,7 @@ def run_gemini_web_engine(
                     script_cols=script_cols,
                 )
 
-                prev_count, prev_text = _gemini_web_latest_response_text(page)
+                prev_count, prev_text = _gemini_web_latest_response_text(page, marker)
                 editor = page.locator(editor_sel).first
                 editor.click(timeout=10000)
                 try:
@@ -1834,7 +1884,7 @@ def run_gemini_web_engine(
                 send_btn = page.locator(
                     'button[aria-label*="Send"], button[aria-label*="发送"], button.send-button'
                 ).first
-                if send_btn.count() > 0:
+                if send_btn.count() > 0 and send_btn.is_visible():
                     send_btn.click(timeout=10000)
                 else:
                     page.keyboard.press("Enter")
@@ -1846,7 +1896,7 @@ def run_gemini_web_engine(
                 parsed_obj: dict[str, Any] | None = None
                 while time.monotonic() < deadline:
                     time.sleep(2.0)
-                    cur_count, cur_text = _gemini_web_latest_response_text(page)
+                    cur_count, cur_text = _gemini_web_latest_response_text(page, marker)
                     stop_visible = page.locator(
                         'button[aria-label*="Stop"], button[aria-label*="停止"]'
                     ).count() > 0
@@ -1858,7 +1908,9 @@ def run_gemini_web_engine(
                             parsed_obj = _extract_json_dict_from_text(last_text)
                             if parsed_obj and isinstance(parsed_obj.get("scripts"), list) and len(parsed_obj["scripts"]) >= script_count:
                                 break
-                            if time.monotonic() - stable_since >= 10.0:
+                            if cur_count > prev_count and time.monotonic() - stable_since >= 8.0:
+                                break
+                            if time.monotonic() - stable_since >= 15.0:
                                 break
 
                 if not last_text:
