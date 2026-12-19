@@ -1894,82 +1894,92 @@ def run_gemini_web_engine(
                 if use_video and video_local is not None:
                     files_to_upload.append(video_local)
                 files_to_upload.extend(image_locals[:6])
-                if files_to_upload:
-                    log(f"Gemini Web: uploading {len(files_to_upload)} file(s) for {rid}: {[f.name for f in files_to_upload]}")
-                    _gemini_web_upload_files(page, files_to_upload)
-                    time.sleep(3.0 if use_video else 1.5)
 
-                run_tag = f"{rid}-{job_id[-6:]}"
-                marker = f"【任务编号：{run_tag}】"
-                prompt = build_gemini_web_prompt(
-                    rid=run_tag,
-                    has_video=use_video,
-                    image_count=len(image_locals[:6]),
-                    product_name=product_name,
-                    task_name=task_name,
-                    analysis_prompt=analysis_prompt,
-                    script_count=script_count,
-                    script_cols=script_cols,
-                )
-
-                prev_count, prev_text = _gemini_web_latest_response_text(page, marker)
-                editor = page.locator(editor_sel).first
-                editor.click(timeout=10000)
-                # Clear any leftover draft text in the textbox before inserting prompt
-                page.keyboard.press("Meta+a" if sys.platform == "darwin" else "Control+a")
-                page.keyboard.press("Backspace")
-                time.sleep(0.2)
-                page.keyboard.insert_text(prompt)
-                log(f"Gemini Web: inserted prompt ({len(prompt)} chars) for {rid}, waiting for Send button ready...")
-
-                send_sel = 'button[aria-label="Send message"], button[aria-label*="Send"], button[aria-label*="发送"], button.send-button'
-                send_deadline = time.monotonic() + 90.0
-                sent = False
-                while time.monotonic() < send_deadline:
-                    send_btn = page.locator(send_sel).first
-                    if send_btn.count() > 0 and send_btn.is_visible():
-                        aria_dis = (send_btn.get_attribute("aria-disabled") or "").lower()
-                        if not send_btn.is_disabled() and aria_dis != "true":
-                            send_btn.click(timeout=10000)
-                            sent = True
-                            log(f"Gemini Web: clicked Send for {rid}")
-                            break
-                    time.sleep(1.5)
-                if not sent:
-                    page.keyboard.press("Enter")
-                    log(f"Gemini Web: pressed Enter fallback for {rid}")
-
-                # Wait for Gemini response to appear and stabilize
-                deadline = time.monotonic() + 300.0
-                last_dom_text = ""
-                final_text = ""
-                stable_since: float | None = None
                 parsed_obj: dict[str, Any] | None = None
-                while time.monotonic() < deadline:
-                    time.sleep(2.5)
-                    cur_count, cur_text = _gemini_web_latest_response_text(page, marker)
-                    stop_visible = page.locator(
-                        'button[aria-label*="Stop"], button[aria-label*="停止"]'
-                    ).count() > 0
-                    if cur_count > prev_count or (cur_text and cur_text != prev_text):
-                        if cur_text != last_dom_text:
-                            last_dom_text = cur_text
-                            stable_since = time.monotonic()
-                        elif (not stop_visible) and stable_since and (time.monotonic() - stable_since >= 4.0):
-                            copied = _gemini_web_copy_latest_response(page) if cur_count > prev_count else ""
-                            final_text = copied or last_dom_text
-                            if copied:
-                                log(f"Gemini Web: copied raw response ({len(copied)} chars) for {rid}")
-                            parsed_obj = _extract_json_dict_from_text(final_text)
-                            if parsed_obj and isinstance(parsed_obj.get("scripts"), list) and len(parsed_obj["scripts"]) >= script_count:
-                                break
-                            if cur_count > prev_count and time.monotonic() - stable_since >= 8.0:
-                                break
-                            if time.monotonic() - stable_since >= 15.0:
-                                break
+                final_text = ""
+                for row_attempt in range(1, 4):
+                    if files_to_upload:
+                        log(f"Gemini Web: uploading {len(files_to_upload)} file(s) for {rid} (attempt {row_attempt}): {[f.name for f in files_to_upload]}")
+                        _gemini_web_upload_files(page, files_to_upload)
+                        time.sleep(8.0 if use_video else 2.0)
 
-                if not final_text:
-                    final_text = last_dom_text
+                    run_tag = f"{rid}-{job_id[-6:]}-a{row_attempt}"
+                    marker = f"【任务编号：{run_tag}】"
+                    prompt = build_gemini_web_prompt(
+                        rid=run_tag,
+                        has_video=use_video,
+                        image_count=len(image_locals[:6]),
+                        product_name=product_name,
+                        task_name=task_name,
+                        analysis_prompt=analysis_prompt,
+                        script_count=script_count,
+                        script_cols=script_cols,
+                    )
+
+                    prev_count, prev_text = _gemini_web_latest_response_text(page, marker)
+                    editor = page.locator(editor_sel).first
+                    editor.click(timeout=10000)
+                    # Clear any leftover draft text in the textbox before inserting prompt
+                    page.keyboard.press("Meta+a" if sys.platform == "darwin" else "Control+a")
+                    page.keyboard.press("Backspace")
+                    time.sleep(0.2)
+                    page.keyboard.insert_text(prompt)
+                    log(f"Gemini Web: inserted prompt ({len(prompt)} chars) for {rid} (attempt {row_attempt}), waiting for Send button ready...")
+
+                    send_sel = 'button[aria-label="Send message"], button[aria-label*="Send"], button[aria-label*="发送"], button.send-button'
+                    send_deadline = time.monotonic() + 90.0
+                    sent = False
+                    while time.monotonic() < send_deadline:
+                        send_btn = page.locator(send_sel).first
+                        if send_btn.count() > 0 and send_btn.is_visible():
+                            aria_dis = (send_btn.get_attribute("aria-disabled") or "").lower()
+                            if not send_btn.is_disabled() and aria_dis != "true":
+                                send_btn.click(timeout=10000)
+                                sent = True
+                                log(f"Gemini Web: clicked Send for {rid} (attempt {row_attempt})")
+                                break
+                        time.sleep(1.5)
+                    if not sent:
+                        page.keyboard.press("Enter")
+                        log(f"Gemini Web: pressed Enter fallback for {rid} (attempt {row_attempt})")
+
+                    # Wait for Gemini response to appear and stabilize
+                    deadline = time.monotonic() + 300.0
+                    last_dom_text = ""
+                    final_text = ""
+                    stable_since: float | None = None
+                    parsed_obj = None
+                    while time.monotonic() < deadline:
+                        time.sleep(2.5)
+                        cur_count, cur_text = _gemini_web_latest_response_text(page, marker)
+                        stop_visible = page.locator(
+                            'button[aria-label*="Stop"], button[aria-label*="停止"]'
+                        ).count() > 0
+                        if cur_count > prev_count or (cur_text and cur_text != prev_text):
+                            if cur_text != last_dom_text:
+                                last_dom_text = cur_text
+                                stable_since = time.monotonic()
+                            elif (not stop_visible) and stable_since and (time.monotonic() - stable_since >= 4.0):
+                                copied = _gemini_web_copy_latest_response(page) if cur_count > prev_count else ""
+                                final_text = copied or last_dom_text
+                                if copied:
+                                    log(f"Gemini Web: copied raw response ({len(copied)} chars) for {rid}")
+                                parsed_obj = _extract_json_dict_from_text(final_text)
+                                if parsed_obj and isinstance(parsed_obj.get("scripts"), list) and len(parsed_obj["scripts"]) >= script_count:
+                                    break
+                                if cur_count > prev_count and time.monotonic() - stable_since >= 6.0:
+                                    break
+                                if time.monotonic() - stable_since >= 12.0:
+                                    break
+
+                    if not final_text:
+                        final_text = last_dom_text
+                    if parsed_obj and isinstance(parsed_obj.get("scripts"), list) and len(parsed_obj["scripts"]) >= script_count:
+                        break
+                    log(f"Gemini Web: attempt {row_attempt} for {rid} returned non-JSON/refusal ({len(final_text)} chars): {final_text[:80]!r}")
+                    if row_attempt < 3:
+                        time.sleep(3.0)
+
                 if not final_text:
                     raise RuntimeError(f"Gemini 网页版未返回内容（{rid} / {product_name}）")
                 summary, scripts = parse_scripts_output(out_json_path, final_text, script_cols, raw_obj=parsed_obj)
