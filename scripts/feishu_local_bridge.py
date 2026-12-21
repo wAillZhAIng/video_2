@@ -1998,7 +1998,30 @@ def run_gemini_web_engine(
                         time.sleep(3.0)
 
                 if not (parsed_obj and isinstance(parsed_obj.get("scripts"), list) and len(parsed_obj["scripts"]) >= script_count):
-                    # Automatic fallback to local Codex engine when Gemini Web refuses a row
+                    # Automatic fallback: prefer Antigravity (local daemon), then Codex
+                    rea_fb_dir = row.get("rea_out") or (row["rec_dir"] / "rea_out")
+                    if use_video and video_local is not None and not (rea_fb_dir / "breakdown.json").is_file():
+                        run_rea_video_decompose(video_local, rea_fb_dir)
+                    if check_antigravity_reachable():
+                        log(f"Gemini Web refused {rid} after retries; falling back to local Antigravity engine for this row")
+                        post_progress(
+                            job_id,
+                            status="analyzing",
+                            current_record_id=rid,
+                            current_stage=f"Gemini 网页版拒答「{product_name}」，自动切换本机 Antigravity 兜底生成脚本…",
+                            log=f"行 {rid}（{product_name}）触发 Gemini 网页版拒答，自动切换本机 Antigravity 兜底",
+                        )
+                        fb_row = {**row, "rea_out": rea_fb_dir if use_video else None}
+                        run_antigravity_batch_engine(
+                            job_id=job_id,
+                            pending_rows=[fb_row],
+                            analysis_prompt=analysis_prompt,
+                            script_count=script_count,
+                            script_cols=script_cols,
+                            on_row_ready=on_row_ready,
+                            script_source=script_source,
+                        )
+                        continue
                     if find_codex_exe():
                         log(f"Gemini Web refused {rid} after retries; falling back to local Codex engine for this row")
                         post_progress(
@@ -2008,9 +2031,6 @@ def run_gemini_web_engine(
                             current_stage=f"Gemini 网页版拒答「{product_name}」，自动切换本机 Codex 兜底生成脚本…",
                             log=f"行 {rid}（{product_name}）触发 Gemini 网页版拒答，自动切换本机 Codex 兜底",
                         )
-                        rea_fb_dir = row.get("rea_out") or (row["rec_dir"] / "rea_out")
-                        if use_video and video_local is not None and not (rea_fb_dir / "breakdown.json").is_file():
-                            run_rea_video_decompose(video_local, rea_fb_dir)
                         fb_prompt = (
                             build_agent_prompt_replicate(
                                 video_path=video_local,
