@@ -2208,7 +2208,7 @@ def process_sync_job(claimed: dict[str, Any]) -> None:
     analysis_prompt = str(cfg.get("analysis_prompt") or "")
     force_rerun = bool(job.get("force_rerun"))
     script_source = "reference_video" if str(cfg.get("script_source") or "") == "reference_video" else "product_images"
-    sync_root = Path(cfg.get("local_sync_dir") or str(SYNC_DIR_DEFAULT))
+    sync_root = Path(cfg.get("local_sync_dir") or str(SYNC_DIR_DEFAULT)).resolve()
     sync_root.mkdir(parents=True, exist_ok=True)
     checkpoint = SyncCheckpoint(sync_root, job_id)
 
