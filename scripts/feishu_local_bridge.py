@@ -1898,10 +1898,27 @@ def run_gemini_web_engine(
                 parsed_obj: dict[str, Any] | None = None
                 final_text = ""
                 for row_attempt in range(1, 4):
-                    if files_to_upload:
-                        log(f"Gemini Web: uploading {len(files_to_upload)} file(s) for {rid} (attempt {row_attempt}): {[f.name for f in files_to_upload]}")
-                        _gemini_web_upload_files(page, files_to_upload)
-                        time.sleep(8.0 if use_video else 2.0)
+                    attempt_files = list(files_to_upload)
+                    extra_video_md = ""
+                    # On attempt 3, if raw MP4 triggered Gemini Web refusal, fall back to local storyboard.jpg + VIDEO.md
+                    if row_attempt == 3 and use_video and video_local is not None:
+                        try:
+                            rea_fallback_dir = row.get("rea_out") or (row["rec_dir"] / "rea_out")
+                            log(f"Gemini Web: falling back to storyboard.jpg + VIDEO.md for {rid} on attempt 3")
+                            run_rea_video_decompose(video_local, rea_fallback_dir)
+                            sb = rea_fallback_dir / "storyboard.jpg"
+                            vmd = rea_fallback_dir / "VIDEO.md"
+                            attempt_files = ([sb] if sb.is_file() else []) + image_locals[:6]
+                            if vmd.is_file():
+                                extra_video_md = "\n\n【参考视频本地拆解与旁白摘录】\n" + vmd.read_text(encoding="utf-8")[:2500]
+                        except Exception as fb_exc:
+                            log(f"Gemini Web storyboard fallback warning for {rid}: {fb_exc}")
+
+                    if attempt_files:
+                        log(f"Gemini Web: uploading {len(attempt_files)} file(s) for {rid} (attempt {row_attempt}): {[f.name for f in attempt_files]}")
+                        _gemini_web_upload_files(page, attempt_files)
+                        has_mp4 = any(f.suffix.lower() in {".mp4", ".mov", ".mkv", ".webm"} for f in attempt_files)
+                        time.sleep(8.0 if has_mp4 else 2.5)
 
                     run_tag = f"{rid}-{job_id[-6:]}-a{row_attempt}"
                     marker = f"【任务编号：{run_tag}】"
@@ -1911,7 +1928,7 @@ def run_gemini_web_engine(
                         image_count=len(image_locals[:6]),
                         product_name=product_name,
                         task_name=task_name,
-                        analysis_prompt=analysis_prompt,
+                        analysis_prompt=analysis_prompt + extra_video_md,
                         script_count=script_count,
                         script_cols=script_cols,
                     )
