@@ -1897,11 +1897,11 @@ def run_gemini_web_engine(
 
                 parsed_obj: dict[str, Any] | None = None
                 final_text = ""
-                for row_attempt in range(1, 4):
+                for row_attempt in range(1, 3):
                     attempt_files = list(files_to_upload)
                     extra_video_md = ""
-                    # On attempt 3, if raw MP4 triggered Gemini Web refusal, fall back to local storyboard.jpg + VIDEO.md
-                    if row_attempt == 3 and use_video and video_local is not None:
+                    # On attempt 2, if raw MP4 triggered Gemini Web refusal, fall back to local storyboard.jpg + VIDEO.md
+                    if row_attempt == 2 and use_video and video_local is not None:
                         try:
                             rea_fallback_dir = row.get("rea_out") or (row["rec_dir"] / "rea_out")
                             log(f"Gemini Web: falling back to storyboard.jpg + VIDEO.md for {rid} on attempt 3")
@@ -1997,8 +1997,52 @@ def run_gemini_web_engine(
                     if row_attempt < 3:
                         time.sleep(3.0)
 
-                if not final_text:
-                    raise RuntimeError(f"Gemini 网页版未返回内容（{rid} / {product_name}）")
+                if not (parsed_obj and isinstance(parsed_obj.get("scripts"), list) and len(parsed_obj["scripts"]) >= script_count):
+                    # Automatic fallback to local Codex engine when Gemini Web refuses a row
+                    if find_codex_exe():
+                        log(f"Gemini Web refused {rid} after retries; falling back to local Codex engine for this row")
+                        post_progress(
+                            job_id,
+                            status="analyzing",
+                            current_record_id=rid,
+                            current_stage=f"Gemini 网页版拒答「{product_name}」，自动切换本机 Codex 兜底生成脚本…",
+                            log=f"行 {rid}（{product_name}）触发 Gemini 网页版拒答，自动切换本机 Codex 兜底",
+                        )
+                        rea_fb_dir = row.get("rea_out") or (row["rec_dir"] / "rea_out")
+                        if use_video and video_local is not None and not (rea_fb_dir / "breakdown.json").is_file():
+                            run_rea_video_decompose(video_local, rea_fb_dir)
+                        fb_prompt = (
+                            build_agent_prompt_replicate(
+                                video_path=video_local,
+                                image_paths=image_locals,
+                                rea_out_dir=rea_fb_dir if use_video else None,
+                                output_json_path=out_json_path,
+                                product_name=product_name,
+                                task_name=task_name,
+                                analysis_prompt=analysis_prompt,
+                                script_count=script_count,
+                                script_cols=script_cols,
+                                engine="codex",
+                            )
+                            if use_video
+                            else build_agent_prompt(
+                                image_paths=image_locals,
+                                output_json_path=out_json_path,
+                                product_name=product_name,
+                                task_name=task_name,
+                                analysis_prompt=analysis_prompt,
+                                script_count=script_count,
+                                script_cols=script_cols,
+                                engine="codex",
+                            )
+                        )
+                        summary, scripts, _ = run_codex_engine(
+                            fb_prompt, row["rec_dir"], out_json_path, script_cols, thread_id=None
+                        )
+                        on_row_ready(row, summary, scripts)
+                        continue
+                    if not final_text:
+                        raise RuntimeError(f"Gemini 网页版未返回内容（{rid} / {product_name}）")
                 summary, scripts = parse_scripts_output(out_json_path, final_text, script_cols, raw_obj=parsed_obj)
                 out_json_path.write_text(
                     json.dumps({"summary": summary, "scripts": scripts}, ensure_ascii=False, indent=2),
