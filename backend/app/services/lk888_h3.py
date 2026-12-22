@@ -331,8 +331,10 @@ class Lk888H3Video:
         dur = end - start
         if dur > 14.5:
             dur = 14.5
-        if dur < 2.0:
-            dur = min(2.0, max(2.0, src_dur - start)) if src_dur >= 2.0 else 2.0
+        if dur < 2.15:
+            dur = 2.15
+        if src_dur > 0.0 and start + dur > src_dur:
+            start = max(0.0, src_dur - dur)
 
         needs_trim = (
             True  # Always strip audio (-an) and normalize H.264/MP4 so reference video BGM never leaks into MiniMax H3
@@ -347,6 +349,7 @@ class Lk888H3Video:
                 str(ffmpeg), '-y',
                 '-ss', f'{start:.3f}',
                 '-i', str(src_path),
+                '-vf', 'tpad=stop_mode=clone:stop_duration=0.5',
                 '-t', f'{dur:.3f}',
                 '-c:v', 'libx264', '-preset', 'fast', '-crf', '23',
                 '-pix_fmt', 'yuv420p',
